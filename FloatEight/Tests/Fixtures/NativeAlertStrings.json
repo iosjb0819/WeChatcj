@@ -1,0 +1,92 @@
+[
+  {
+    "locale": "ar.lproj",
+    "original": "يسمح بـ 5 نوافذ عائمة بحد أقصى. وسيؤدي إضافة المزيد إلى إغلاق الأقدم.",
+    "expected": "يسمح بـ 8 نوافذ عائمة بحد أقصى. وسيؤدي إضافة المزيد إلى إغلاق الأقدم."
+  },
+  {
+    "locale": "de.lproj",
+    "original": "Höchstzahl von 5 schwebenden Fenstern erreicht. Wenn Sie weitere öffnen, werden die ältesten geschlossen.",
+    "expected": "Höchstzahl von 8 schwebenden Fenstern erreicht. Wenn Sie weitere öffnen, werden die ältesten geschlossen."
+  },
+  {
+    "locale": "en.lproj",
+    "original": "A maximum of 5 floating windows is allowed. Adding more will close the earliest one.",
+    "expected": "A maximum of 8 floating windows is allowed. Adding more will close the earliest one."
+  },
+  {
+    "locale": "es.lproj",
+    "original": "Se permite un máximo de cinco ventanas flotantes. Si agrega más, se cerrará la más antigua.",
+    "expected": "Se permite un máximo de 8 ventanas flotantes. Si agrega más, se cerrará la más antigua."
+  },
+  {
+    "locale": "fr.lproj",
+    "original": "Jusqu’à 5 fenêtres flottantes sont autorisées. En ajouter plus fermera les plus anciennes.",
+    "expected": "Jusqu’à 8 fenêtres flottantes sont autorisées. En ajouter plus fermera les plus anciennes."
+  },
+  {
+    "locale": "id.lproj",
+    "original": "Maksimal 5 jendela mengambang yang diperbolehkan. Menambahkan lebih banyak jendela akan menutup jendela awal.",
+    "expected": "Maksimal 8 jendela mengambang yang diperbolehkan. Menambahkan lebih banyak jendela akan menutup jendela awal."
+  },
+  {
+    "locale": "it.lproj",
+    "original": "Sono consentite massimo di 5 finestre mobili. Aggiungendone di più, verrà chiusa la prima.",
+    "expected": "Sono consentite massimo di 8 finestre mobili. Aggiungendone di più, verrà chiusa la prima."
+  },
+  {
+    "locale": "ja.lproj",
+    "original": "フローティングウィンドウは最大5つまで表示できます。これ以上追加すると、最も早く開いたウィンドウが閉じられます。",
+    "expected": "フローティングウィンドウは最大8つまで表示できます。これ以上追加すると、最も早く開いたウィンドウが閉じられます。"
+  },
+  {
+    "locale": "ko.lproj",
+    "original": "플로팅 윈도우 최대 한도 5개에 도달했습니다. 더 추가하면 가장 빠른 항목이 닫힙니다.",
+    "expected": "플로팅 윈도우 최대 한도 8개에 도달했습니다. 더 추가하면 가장 빠른 항목이 닫힙니다."
+  },
+  {
+    "locale": "ms.lproj",
+    "original": "Maksimum 5 tetingkap terapung dibenarkan. Penambahan tetingkap akan menutup tetingkap yang terawal.",
+    "expected": "Maksimum 8 tetingkap terapung dibenarkan. Penambahan tetingkap akan menutup tetingkap yang terawal."
+  },
+  {
+    "locale": "pt.lproj",
+    "original": "É permitido um máximo de 5 janelas flutuantes. A adição de mais janelas fechará a primeira.",
+    "expected": "É permitido um máximo de 8 janelas flutuantes. A adição de mais janelas fechará a primeira."
+  },
+  {
+    "locale": "ru.lproj",
+    "original": "Разрешено не более 5 плавающих окон. Если вы добавите новые, предыдущие будут закрыты.",
+    "expected": "Разрешено не более 8 плавающих окон. Если вы добавите новые, предыдущие будут закрыты."
+  },
+  {
+    "locale": "th.lproj",
+    "original": "อนุญาตหน้าต่างลอยสูงสุด 5 รายการ เมื่อเพิ่มอีกจะเป็นการปิดอันที่เก่าที่สุด",
+    "expected": "อนุญาตหน้าต่างลอยสูงสุด 8 รายการ เมื่อเพิ่มอีกจะเป็นการปิดอันที่เก่าที่สุด"
+  },
+  {
+    "locale": "tr.lproj",
+    "original": "En fazla 5 kayan pencereye izin verilir. Daha fazlasını eklemek en erken olanı kapatacaktır.",
+    "expected": "En fazla 8 kayan pencereye izin verilir. Daha fazlasını eklemek en erken olanı kapatacaktır."
+  },
+  {
+    "locale": "vi.lproj",
+    "original": "Cho phép tối đa 5 cửa sổ nổi. Thêm nhiều hơn sẽ đóng cửa sổ sớm nhất.",
+    "expected": "Cho phép tối đa 8 cửa sổ nổi. Thêm nhiều hơn sẽ đóng cửa sổ sớm nhất."
+  },
+  {
+    "locale": "zh_CN.lproj",
+    "original": "已满 5 个浮窗，继续添加将关闭最早加入的浮窗。",
+    "expected": "已满 8 个浮窗，继续添加将关闭最早加入的浮窗。"
+  },
+  {
+    "locale": "zh_HK.lproj",
+    "original": "已滿 5 個浮窗，繼續新增將關閉最早加入的浮窗。",
+    "expected": "已滿 8 個浮窗，繼續新增將關閉最早加入的浮窗。"
+  },
+  {
+    "locale": "zh_TW.lproj",
+    "original": "已滿 5 個浮窗，繼續新增將關閉最早加入的浮窗。",
+    "expected": "已滿 8 個浮窗，繼續新增將關閉最早加入的浮窗。"
+  }
+]
