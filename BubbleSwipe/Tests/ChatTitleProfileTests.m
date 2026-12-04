@@ -87,15 +87,21 @@ static NSUInteger checks = 0;
 @property(nonatomic, strong) FakeSearchHelper *m_msgSearchHelper;
 @property(nonatomic) BOOL exposeVCOpenContact;
 @property(nonatomic) BOOL exposeVCOpenChatInfo;
+@property(nonatomic) BOOL exposeVCOnSearchButton;
+@property(nonatomic) BOOL exposeVCOnSearchItem;
 @property(nonatomic) BOOL exposeVCOpenMsgSearch;
 @property(nonatomic) BOOL lazyInitHelper;
 @property(nonatomic) int lastInitScene;
 @property(nonatomic, strong) id vcOpenedContact;
 @property(nonatomic) NSUInteger vcOpenChatInfoCount;
+@property(nonatomic) NSUInteger vcOnSearchButtonCount;
+@property(nonatomic) NSUInteger vcOnSearchItemCount;
 @property(nonatomic) NSUInteger vcOpenMsgSearchCount;
 - (id)GetContact;
 - (void)OpenContactInfo:(id)contact;
 - (void)openChatInfo:(id)sender;
+- (void)onSearchButton:(id)sender;
+- (void)onSearchItem;
 - (void)openMsgSearch;
 - (void)initMsgSearchHelper:(int)scene;
 @end
@@ -104,6 +110,8 @@ static NSUInteger checks = 0;
 - (id)GetContact { return self.contact; }
 - (void)OpenContactInfo:(id)contact { self.vcOpenedContact = contact; }
 - (void)openChatInfo:(id)sender { (void)sender; self.vcOpenChatInfoCount++; }
+- (void)onSearchButton:(id)sender { (void)sender; self.vcOnSearchButtonCount++; }
+- (void)onSearchItem { self.vcOnSearchItemCount++; }
 - (void)openMsgSearch { self.vcOpenMsgSearchCount++; }
 - (void)initMsgSearchHelper:(int)scene {
     self.lastInitScene = scene;
@@ -114,6 +122,8 @@ static NSUInteger checks = 0;
 - (BOOL)respondsToSelector:(SEL)aSelector {
     if (aSelector == @selector(OpenContactInfo:)) return self.exposeVCOpenContact;
     if (aSelector == @selector(openChatInfo:)) return self.exposeVCOpenChatInfo;
+    if (aSelector == @selector(onSearchButton:)) return self.exposeVCOnSearchButton;
+    if (aSelector == @selector(onSearchItem)) return self.exposeVCOnSearchItem;
     if (aSelector == @selector(openMsgSearch)) return self.exposeVCOpenMsgSearch;
     if (aSelector == @selector(initMsgSearchHelper:)) return self.lazyInitHelper;
     return [super respondsToSelector:aSelector];
@@ -262,7 +272,23 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
         CHECK(roomLogic.openDetailCount == 1);
 
-        // 10. Long-press search: direct VC openMsgSearch
+        // 10a. Long-press search: WeChat 8.0.81 native onSearchButton:
+        FakeChatVC *btnSearchVC = [FakeChatVC new];
+        btnSearchVC.exposeVCOnSearchButton = YES;
+        btnSearchVC.exposeVCOnSearchItem = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:btnSearchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.onSearchButton:"]);
+        CHECK(btnSearchVC.vcOnSearchButtonCount == 1);
+        CHECK(btnSearchVC.vcOnSearchItemCount == 0);
+
+        // 10b. Long-press search: WeChat 8.0.81 native onSearchItem
+        FakeChatVC *itemSearchVC = [FakeChatVC new];
+        itemSearchVC.exposeVCOnSearchItem = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:itemSearchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.onSearchItem"]);
+        CHECK(itemSearchVC.vcOnSearchItemCount == 1);
+
+        // 10c. Long-press search: direct VC openMsgSearch
         FakeChatVC *searchVC = [FakeChatVC new];
         searchVC.exposeVCOpenMsgSearch = YES;
         CHECK([BSSChatTitleProfile openSearchForController:searchVC routeUsed:&route]);

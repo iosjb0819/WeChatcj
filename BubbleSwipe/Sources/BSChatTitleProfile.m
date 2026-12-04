@@ -103,9 +103,19 @@ static BOOL BSCTPushController(id nav, id targetVC) {
 }
 
 static id BSCTSearchHelperForController(id controller) {
-    for (NSString *getter in @[@"getMsgSearchHelper", @"m_msgSearchHelper", @"msgSearchHelper"]) {
+    for (NSString *getter in @[@"getMsgSearchHelper", @"m_msgSearchHelper", @"msgSearchHelper", @"initGetSpecialMsgSearchHelper"]) {
         id helper = BSCTGetObject(controller, getter);
         if (helper) return helper;
+    }
+    for (NSString *ivarName in @[@"m_msgSearchHelper", @"_m_msgSearchHelper", @"msgSearchHelper"]) {
+        Ivar ivar = class_getInstanceVariable([controller class], ivarName.UTF8String);
+        if (ivar) {
+            const char *encoding = ivar_getTypeEncoding(ivar);
+            if (encoding && encoding[0] == '@') {
+                id helper = object_getIvar(controller, ivar);
+                if (helper) return helper;
+            }
+        }
     }
     return nil;
 }
@@ -251,16 +261,16 @@ static NSString *BSCTSearchSelectorHint(id target) {
     BOOL ok = NO;
     NSString *route = nil;
 
-    // 1. Direct native in-chat search entry points on BaseMsgContentViewController.
-    for (NSString *selName in @[@"openMsgSearch", @"onSearchMsg", @"startMsgSearch", @"startSearch", @"showMsgSearch"]) {
-        if (BSCTInvokeVoid0(controller, selName)) {
+    // 1. Direct native in-chat search entry points on BaseMsgContentViewController (confirmed on WeChat 8.0.81).
+    for (NSString *selName in @[@"onSearchButton:", @"openMsgSearch:", @"onSearchMsg:", @"onClickSearch:"]) {
+        if (BSCTInvokeVoid1(controller, selName, nil)) {
             ok = YES; route = [@"vc." stringByAppendingString:selName];
             break;
         }
     }
     if (!ok) {
-        for (NSString *selName in @[@"openMsgSearch:", @"onSearchMsg:", @"onClickSearch:"]) {
-            if (BSCTInvokeVoid1(controller, selName, nil)) {
+        for (NSString *selName in @[@"onSearchItem", @"openMsgSearch", @"onSearchMsg", @"startMsgSearch", @"startSearch", @"showMsgSearch"]) {
+            if (BSCTInvokeVoid0(controller, selName)) {
                 ok = YES; route = [@"vc." stringByAppendingString:selName];
                 break;
             }
@@ -271,7 +281,8 @@ static NSString *BSCTSearchSelectorHint(id target) {
     if (!ok) {
         id helper = BSCTSearchHelperForController(controller);
         if (!helper) {
-            if (BSCTInvokeVoid0(controller, @"initMsgSearchHelper") ||
+            if (BSCTInvokeVoid0(controller, @"initGetSpecialMsgSearchHelper") ||
+                BSCTInvokeVoid0(controller, @"initMsgSearchHelper") ||
                 BSCTInvokeVoidInt(controller, @"initMsgSearchHelper:", 1)) {
                 helper = BSCTSearchHelperForController(controller);
             }
