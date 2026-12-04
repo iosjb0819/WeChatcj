@@ -4,7 +4,7 @@
 
 | 插件 | 当前版本 | 功能 | 安装包 |
 | --- | --- | --- | --- |
-| [气泡滑动](BubbleSwipe/) | `0.3.1` | 左右滑动消息气泡执行引用等动作，引用跳转后可返回阅读位置，聊天页单击顶部标题打开私聊资料页或群聊信息页，长按展开原生搜索 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/BubbleSwipe/dist/气泡滑动_0.3.1.deb) |
+| [气泡滑动](BubbleSwipe/) | `0.3.4` | 左右滑动消息气泡执行引用等动作，引用跳转后可返回阅读位置，聊天页单击顶部标题打开私聊资料页或群聊信息页，长按展开「快速搜索聊天内容」 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/BubbleSwipe/dist/气泡滑动_0.3.4.deb) |
 | [小程序浮窗](FloatEight/) | `0.1.3-r2-test` | 小程序右滑到右下角即可加入微信原生浮窗，普通内容浮窗上限为 8 个 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/FloatEight/dist/local.floateight_0.1.3-r2-test_iphoneos-arm64.deb) |
 
 ## 使用前请看
@@ -17,4 +17,4 @@
 
 Gemini 接手时先读 [GEMINI.md](GEMINI.md)。两个插件各自的 `Sources/`、`Tests/` 和构建脚本都已展开，可直接查看和修改。
 
-`BubbleSwipe` 已更新并打包至 `0.3.1`（含 `arm64/arm64e` 通用库与 `气泡滑动_0.3.1.deb`），聊天页顶部标题支持单击打开微信原生详情页（私聊资料页 / 群聊信息页，返回后仍在原聊天）、长按（0.40s）展开微信原生聊天内搜索，本机 261 项自动化检查已通过，待真机验收。
+`BubbleSwipe` 已更新并打包至 `0.3.4`（含 `arm64/arm64e` 通用库与 `气泡滑动_0.3.4.deb`），已在微信 `8.0.81` + iOS `27.0.1` 真机验证通过：聊天页顶部标题单击打开微信原生详情页（私聊资料页 / 群聊信息页，返回后仍在原聊天）、长按（0.40s）展开原生「快速搜索聊天内容」（`onSearchItem`），本机 264 项自动化检查全部通过。

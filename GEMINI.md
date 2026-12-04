@@ -4,7 +4,7 @@
 
 ## 当前基线
 
-- BubbleSwipe `0.3.4-test` 源码已完成（待执行 `zsh BubbleSwipe/build.sh` 打包）：移除空壳 `MsgSearchHelper` 创建逻辑，改为优先调用微信 `8.0.81` 原生 `onSearchItem`（并保留已初始化 `m_msgSearchHelper` 与 `delegate` 回退），同时在诊断日志中记录 `AddContactToChatRoomViewController` 与 `MsgSearchHelper` 的搜索相关方法名以便精准核对。单击标题打开私聊资料页/群聊信息页保持不变。
+- BubbleSwipe `0.3.4`（`0.3.4-test`）已完成源码、264 项本机测试、`arm64/arm64e` 通用库与 `气泡滑动_0.3.4.deb` 打包，并在微信 `8.0.81` + iOS `27.0.1` 真机验收通过：聊天页顶部标题**单击进入原生详情页**（私聊为对方个人资料页 `delegate.OpenContactInfo:`，群聊为群聊信息页 `vc.openChatInfo:`，返回后仍在原聊天），**长按（0.40s）展开微信原生「快速搜索聊天内容」**（`vc.onSearchItem`）。设置页开关为「标题单击详情 / 长按搜索」（默认开启，向下兼容旧配置）。
 - FloatEight 0.1.3-r2-test 是回退后重新打包的版本。用户选择了原生动画与布局，并保留小程序右下角浮窗。请从 r2 接续。
 - 验收 `BubbleSwipe 0.3.1` 时，请在真机核对：私聊/群聊**单击**顶部标题打开对应原生详情页且返回仍在原聊天；**长按**顶部标题（约 0.40s）展开微信原生搜索页且取消返回原聊天；左上角返回按钮和右上角 `...` 保持原有行为。
 
