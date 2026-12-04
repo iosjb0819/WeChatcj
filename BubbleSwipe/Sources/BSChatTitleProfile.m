@@ -308,6 +308,8 @@ static NSString *BSCTSearchSelectorHint(id target) {
 
 static BOOL (^titleProfileEnabled)(void);
 static const void *titleStateKey = &titleStateKey;
+static BOOL BSCTOpeningSearch = NO;
+static NSString *BSCTLastPresentedInfo = nil;
 
 @interface BSSChatTitleState : NSObject <UIGestureRecognizerDelegate>
 @property(nonatomic, weak) UIViewController *controller;
@@ -407,12 +409,17 @@ static BSSChatTitleState *titleStateFor(UIViewController *vc) {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback prepare];
     NSString *route = nil;
-    BOOL ok = [BSSChatTitleProfile openSearchForController:vc routeUsed:&route];
+    BSCTLastPresentedInfo = nil;
+    BSCTOpeningSearch = YES;
+    BOOL ok = NO;
+    @try {
+        ok = [BSSChatTitleProfile openSearchForController:vc routeUsed:&route];
+    } @finally {
+        BSCTOpeningSearch = NO;
+    }
     if (ok) {
         [feedback impactOccurred];
-        NSString *infoHint = BSCTSearchSelectorHint(NSClassFromString(@"AddContactToChatRoomViewController"));
-        NSString *helperHint = BSCTSearchSelectorHint(NSClassFromString(@"MsgSearchHelper"));
-        [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press search dispatched=1 route=%@ info=%@ helper=%@", route ?: @"unknown", infoHint, helperHint]];
+        [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press search dispatched=1 route=%@ presented=%@", route ?: @"unknown", BSCTLastPresentedInfo ?: @"none"]];
     } else {
         NSString *hint = BSCTSearchSelectorHint(vc);
         [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press search dispatched=0 hints=%@", hint]];
@@ -470,6 +477,26 @@ static BOOL BSCTHookVoidObj(Class cls, SEL sel, void (^after)(UIViewController *
     return YES;
 }
 
+static void BSCTHookPresentKeepContext(Class cls) {
+    SEL sel = @selector(presentViewController:animated:completion:);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 5) return;
+    char ret[8] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    if (strcmp(ret, "v")) return;
+    IMP orig = method_getImplementation(m);
+    class_replaceMethod(cls, sel, imp_implementationWithBlock(^(UIViewController *selfVC, UIViewController *presented, BOOL animated, void (^completion)(void)) {
+        if (BSCTOpeningSearch && presented) {
+            UIModalPresentationStyle oldStyle = presented.modalPresentationStyle;
+            if (oldStyle == UIModalPresentationFullScreen || oldStyle == UIModalPresentationCurrentContext) {
+                presented.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            }
+            BSCTLastPresentedInfo = [NSString stringWithFormat:@"%@(%ld->%ld)", NSStringFromClass(presented.class) ?: @"?", (long)oldStyle, (long)presented.modalPresentationStyle];
+        }
+        ((void (*)(id, SEL, id, BOOL, id))orig)(selfVC, sel, presented, animated, completion);
+    }), method_getTypeEncoding(m));
+}
+
 BOOL BSSInstallChatTitleProfile(BOOL (^enabled)(void)) {
     static BOOL done = NO;
     if (done) return YES;
@@ -483,6 +510,9 @@ BOOL BSSInstallChatTitleProfile(BOOL (^enabled)(void)) {
     BOOL hookedLayout = BSCTHookVoid0(cls, @selector(viewDidLayoutSubviews), attach);
     BSCTHookVoid0(cls, NSSelectorFromString(@"initTitleView"), attach);
     BSCTHookVoidObj(cls, NSSelectorFromString(@"updateTitleView:"), attach);
+    // Keep the chat view mounted behind the search modal so cancelling doesn't flash black.
+    BSCTHookPresentKeepContext(cls);
+    BSCTHookPresentKeepContext(UINavigationController.class);
     done = hookedAppear || hookedLayout;
     return done;
 }
