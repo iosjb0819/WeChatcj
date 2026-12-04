@@ -20,12 +20,6 @@ static NSUInteger checks = 0;
 }
 @end
 
-@interface FakeContactInfoVC : NSObject
-@property(nonatomic, strong) id m_contact;
-@end
-@implementation FakeContactInfoVC
-@end
-
 @interface FakeNav : NSObject
 @property(nonatomic, strong) id pushedVC;
 @property(nonatomic) BOOL pushedAnimated;
@@ -40,15 +34,30 @@ static NSUInteger checks = 0;
 }
 @end
 
+@interface FakeSearchHelper : NSObject
+@property(nonatomic) NSUInteger startSearchCount;
+@property(nonatomic) BOOL throwOnStart;
+- (void)startSearch;
+@end
+@implementation FakeSearchHelper
+- (void)startSearch {
+    if (self.throwOnStart) @throw [NSException exceptionWithName:@"SearchBoom" reason:@"boom" userInfo:nil];
+    self.startSearchCount++;
+}
+@end
+
 @interface FakeLogicDelegate : NSObject
 @property(nonatomic, strong) id contact;
 @property(nonatomic, strong) id openedContact;
 @property(nonatomic) NSUInteger openContactCount;
 @property(nonatomic) NSUInteger openDetailCount;
+@property(nonatomic) NSUInteger openSearchCount;
 @property(nonatomic) BOOL throwOnOpenContact;
+@property(nonatomic) BOOL exposeOpenMsgSearch;
 - (id)GetContact;
 - (void)OpenContactInfo:(id)contact;
 - (void)OpenDetailInfo;
+- (void)openMsgSearch;
 @end
 
 @implementation FakeLogicDelegate
@@ -59,6 +68,11 @@ static NSUInteger checks = 0;
     self.openContactCount++;
 }
 - (void)OpenDetailInfo { self.openDetailCount++; }
+- (void)openMsgSearch { self.openSearchCount++; }
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(openMsgSearch)) return self.exposeOpenMsgSearch;
+    return [super respondsToSelector:aSelector];
+}
 @end
 
 @interface FakeRoomContentLogicController : FakeLogicDelegate
@@ -70,22 +84,38 @@ static NSUInteger checks = 0;
 @property(nonatomic, strong) id contact;
 @property(nonatomic, strong) id m_delegate;
 @property(nonatomic, strong) FakeNav *navigationController;
+@property(nonatomic, strong) FakeSearchHelper *m_msgSearchHelper;
 @property(nonatomic) BOOL exposeVCOpenContact;
 @property(nonatomic) BOOL exposeVCOpenChatInfo;
+@property(nonatomic) BOOL exposeVCOpenMsgSearch;
+@property(nonatomic) BOOL lazyInitHelper;
+@property(nonatomic) int lastInitScene;
 @property(nonatomic, strong) id vcOpenedContact;
 @property(nonatomic) NSUInteger vcOpenChatInfoCount;
+@property(nonatomic) NSUInteger vcOpenMsgSearchCount;
 - (id)GetContact;
 - (void)OpenContactInfo:(id)contact;
 - (void)openChatInfo:(id)sender;
+- (void)openMsgSearch;
+- (void)initMsgSearchHelper:(int)scene;
 @end
 
 @implementation FakeChatVC
 - (id)GetContact { return self.contact; }
 - (void)OpenContactInfo:(id)contact { self.vcOpenedContact = contact; }
 - (void)openChatInfo:(id)sender { (void)sender; self.vcOpenChatInfoCount++; }
+- (void)openMsgSearch { self.vcOpenMsgSearchCount++; }
+- (void)initMsgSearchHelper:(int)scene {
+    self.lastInitScene = scene;
+    if (self.lazyInitHelper && !self.m_msgSearchHelper) {
+        self.m_msgSearchHelper = [FakeSearchHelper new];
+    }
+}
 - (BOOL)respondsToSelector:(SEL)aSelector {
     if (aSelector == @selector(OpenContactInfo:)) return self.exposeVCOpenContact;
     if (aSelector == @selector(openChatInfo:)) return self.exposeVCOpenChatInfo;
+    if (aSelector == @selector(openMsgSearch)) return self.exposeVCOpenMsgSearch;
+    if (aSelector == @selector(initMsgSearchHelper:)) return self.lazyInitHelper;
     return [super respondsToSelector:aSelector];
 }
 @end
@@ -107,10 +137,12 @@ static NSUInteger checks = 0;
 @property(nonatomic, strong) id contact;
 - (id)GetContact;
 - (NSInteger)OpenContactInfo:(id)contact;
+- (NSInteger)openMsgSearch;
 @end
 @implementation FakeBadSigVC
 - (id)GetContact { return self.contact; }
 - (NSInteger)OpenContactInfo:(id)contact { (void)contact; return 42; }
+- (NSInteger)openMsgSearch { return 99; }
 @end
 
 int main(void) {
@@ -119,8 +151,9 @@ int main(void) {
         CHECK([BSSChatTitleProfile contactForController:nil] == nil);
         CHECK([BSSChatTitleProfile chatKindForController:nil contact:nil] == BSSChatKindUnknown);
         CHECK(![BSSChatTitleProfile openDetailForController:nil]);
+        CHECK(![BSSChatTitleProfile openSearchForController:nil]);
 
-        // 2. Single chat via delegate.OpenContactInfo: (primary WeChat native route)
+        // 2. Single chat tap -> delegate.OpenContactInfo: (primary WeChat native route)
         FakeContact *peer = [FakeContact new];
         peer.m_nsUsrName = @"wxid_alice123";
         peer.exposeIsChatroom = YES;
@@ -140,7 +173,7 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenContactInfo:"]);
         CHECK(delegate.openedContact == peer);
         CHECK(delegate.openContactCount == 1);
-        CHECK(singleVC.vcOpenChatInfoCount == 0); // Must NOT open chat info in single chat
+        CHECK(singleVC.vcOpenChatInfoCount == 0);
 
         // 3. Single chat via vc.OpenContactInfo: when exposed directly on VC
         singleVC.exposeVCOpenContact = YES;
@@ -229,13 +262,49 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
         CHECK(roomLogic.openDetailCount == 1);
 
-        // 10. Invalid return signature is skipped safely
+        // 10. Long-press search: direct VC openMsgSearch
+        FakeChatVC *searchVC = [FakeChatVC new];
+        searchVC.exposeVCOpenMsgSearch = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:searchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.openMsgSearch"]);
+        CHECK(searchVC.vcOpenMsgSearchCount == 1);
+
+        // 11. Long-press search: existing m_msgSearchHelper.startSearch
+        FakeChatVC *helperVC = [FakeChatVC new];
+        helperVC.m_msgSearchHelper = [FakeSearchHelper new];
+        CHECK([BSSChatTitleProfile openSearchForController:helperVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"helper.startSearch"]);
+        CHECK(helperVC.m_msgSearchHelper.startSearchCount == 1);
+
+        // 12. Long-press search: lazy initMsgSearchHelper:1 then startSearch
+        FakeChatVC *lazyVC = [FakeChatVC new];
+        lazyVC.lazyInitHelper = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:lazyVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"helper.startSearch"]);
+        CHECK(lazyVC.lastInitScene == 1);
+        CHECK(lazyVC.m_msgSearchHelper.startSearchCount == 1);
+
+        // 13. Long-press search: helper throws -> falls back to delegate.openMsgSearch
+        FakeLogicDelegate *searchDelegate = [FakeLogicDelegate new];
+        searchDelegate.exposeOpenMsgSearch = YES;
+        FakeSearchHelper *badHelper = [FakeSearchHelper new];
+        badHelper.throwOnStart = YES;
+        FakeChatVC *fallbackSearchVC = [FakeChatVC new];
+        fallbackSearchVC.m_msgSearchHelper = badHelper;
+        fallbackSearchVC.m_delegate = searchDelegate;
+        CHECK([BSSChatTitleProfile openSearchForController:fallbackSearchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"delegate.openMsgSearch"]);
+        CHECK(searchDelegate.openSearchCount == 1);
+
+        // 14. Invalid return signatures are skipped safely for both detail and search
         FakeBadSigVC *badSigVC = [FakeBadSigVC new];
         badSigVC.contact = peer;
         CHECK(![BSSChatTitleProfile openDetailForController:badSigVC routeUsed:&route]);
         CHECK(route == nil);
+        CHECK(![BSSChatTitleProfile openSearchForController:badSigVC routeUsed:&route]);
+        CHECK(route == nil);
 
-        printf("PASS: %lu chat title profile checks (single/group/OpenIM detection, dispatch priority, fallback push, exception & signature safety)\n", (unsigned long)checks);
+        printf("PASS: %lu chat title profile & search checks (tap detail + long-press native search, fallback, exception & signature safety)\n", (unsigned long)checks);
     }
     return 0;
 }

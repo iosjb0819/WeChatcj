@@ -154,7 +154,7 @@ static UITableViewCell *BSSettingsCell(void) {
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {return @[@"左滑",@"右滑",@""][section];}
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
     if (section!=2) return nil;
-    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。长按聊天顶部标题可打开私聊资料页或群聊信息页。":BSSSettings.shared.status;
+    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。单击聊天顶部标题打开详情页，长按展开原生搜索。":BSSSettings.shared.status;
 }
 - (NSString *)key:(NSIndexPath *)p {
     if (p.section==2) return p.row==0?@"jump":@"titleProfile";
@@ -169,7 +169,7 @@ static UITableViewCell *BSSettingsCell(void) {
     }
     NSString *key=[self key:p];
     if (p.section==2 || p.row==0) {
-        c.textLabel.text=p.section==2?(p.row==0?@"引用跳转与阅读返回":@"长按标题打开详情页"):p.section==0?@"启用左滑手势":@"启用右滑手势";
+        c.textLabel.text=p.section==2?(p.row==0?@"引用跳转与阅读返回":@"标题单击详情 / 长按搜索"):p.section==0?@"启用左滑手势":@"启用右滑手势";
         UISwitch *sw=[UISwitch new];sw.on=[BSSSettings.shared.values[key] boolValue];sw.accessibilityIdentifier=key;sw.enabled=BSSSettings.shared.available;
         [sw addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];c.accessoryView=sw;c.selectionStyle=UITableViewCellSelectionStyleNone;
     } else {

@@ -66,6 +66,25 @@ static BOOL BSCTInvokeVoid1(id target, NSString *name, id arg) {
     }
 }
 
+static BOOL BSCTInvokeVoidInt(id target, NSString *name, int arg) {
+    if (!target || !name.length) return NO;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "v")) return NO;
+        const char *argType = [sig getArgumentTypeAtIndex:2];
+        if (strcmp(argType, @encode(int)) && strcmp(argType, @encode(unsigned int)) &&
+            strcmp(argType, @encode(NSInteger)) && strcmp(argType, @encode(NSUInteger))) {
+            return NO;
+        }
+        ((void (*)(id, SEL, int))objc_msgSend)(target, sel, arg);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
 static BOOL BSCTPushController(id nav, id targetVC) {
     if (!nav || !targetVC) return NO;
     SEL sel = NSSelectorFromString(@"pushViewController:animated:");
@@ -83,9 +102,38 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     }
 }
 
+static id BSCTSearchHelperForController(id controller) {
+    for (NSString *getter in @[@"getMsgSearchHelper", @"m_msgSearchHelper", @"msgSearchHelper"]) {
+        id helper = BSCTGetObject(controller, getter);
+        if (helper) return helper;
+    }
+    return nil;
+}
+
+#if TARGET_OS_IPHONE
+static NSString *BSCTSearchSelectorHint(id target) {
+    if (!target) return @"";
+    NSMutableArray<NSString *> *matches = [NSMutableArray new];
+    Class cls = [target class];
+    for (int depth = 0; cls && depth < 3 && matches.count < 8; depth++, cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned int i = 0; i < count && matches.count < 8; i++) {
+            NSString *name = NSStringFromSelector(method_getName(methods[i]));
+            if ([name rangeOfString:@"search" options:NSCaseInsensitiveSearch].location != NSNotFound &&
+                ![matches containsObject:name]) {
+                [matches addObject:name];
+            }
+        }
+        free(methods);
+    }
+    return [matches componentsJoinedByString:@","];
+}
+#endif
+
 @implementation BSSChatTitleProfile
 
-+ (nullable id)logicDelegateForController:(id)controller {
++ (nullable id)logicDelegateForController:(nullable id)controller {
     if (!controller) return nil;
     for (NSString *getter in @[@"m_delegate", @"delegate", @"getLogicController"]) {
         id candidate = BSCTGetObject(controller, getter);
@@ -94,7 +142,7 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     return nil;
 }
 
-+ (nullable id)contactForController:(id)controller {
++ (nullable id)contactForController:(nullable id)controller {
     if (!controller) return nil;
     for (NSString *getter in @[@"GetContact", @"getContact", @"getChatContact", @"m_contact"]) {
         id contact = BSCTGetObject(controller, getter);
@@ -110,7 +158,7 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     return nil;
 }
 
-+ (BSSChatKind)chatKindForController:(id)controller contact:(nullable id)contact {
++ (BSSChatKind)chatKindForController:(nullable id)controller contact:(nullable id)contact {
     if (!controller && !contact) return BSSChatKindUnknown;
     id resolvedContact = contact ?: [self contactForController:controller];
     if (resolvedContact) {
@@ -138,11 +186,11 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     return resolvedContact ? BSSChatKindSingle : BSSChatKindUnknown;
 }
 
-+ (BOOL)openDetailForController:(id)controller {
++ (BOOL)openDetailForController:(nullable id)controller {
     return [self openDetailForController:controller routeUsed:nil];
 }
 
-+ (BOOL)openDetailForController:(id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed {
++ (BOOL)openDetailForController:(nullable id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed {
     if (routeUsed) *routeUsed = nil;
     if (!controller) return NO;
 
@@ -192,6 +240,66 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     return ok;
 }
 
++ (BOOL)openSearchForController:(nullable id)controller {
+    return [self openSearchForController:controller routeUsed:nil];
+}
+
++ (BOOL)openSearchForController:(nullable id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed {
+    if (routeUsed) *routeUsed = nil;
+    if (!controller) return NO;
+
+    BOOL ok = NO;
+    NSString *route = nil;
+
+    // 1. Direct native in-chat search entry points on BaseMsgContentViewController.
+    for (NSString *selName in @[@"openMsgSearch", @"onSearchMsg", @"startMsgSearch", @"startSearch", @"showMsgSearch"]) {
+        if (BSCTInvokeVoid0(controller, selName)) {
+            ok = YES; route = [@"vc." stringByAppendingString:selName];
+            break;
+        }
+    }
+    if (!ok) {
+        for (NSString *selName in @[@"openMsgSearch:", @"onSearchMsg:", @"onClickSearch:"]) {
+            if (BSCTInvokeVoid1(controller, selName, nil)) {
+                ok = YES; route = [@"vc." stringByAppendingString:selName];
+                break;
+            }
+        }
+    }
+
+    // 2. Native MsgSearchHelper owned by BaseMsgContentViewController (lazy-init if needed).
+    if (!ok) {
+        id helper = BSCTSearchHelperForController(controller);
+        if (!helper) {
+            if (BSCTInvokeVoid0(controller, @"initMsgSearchHelper") ||
+                BSCTInvokeVoidInt(controller, @"initMsgSearchHelper:", 1)) {
+                helper = BSCTSearchHelperForController(controller);
+            }
+        }
+        if (helper) {
+            if (BSCTInvokeVoid0(helper, @"startSearch")) {
+                ok = YES; route = @"helper.startSearch";
+            } else if (BSCTInvokeVoid1(helper, @"startSearch:", nil)) {
+                ok = YES; route = @"helper.startSearch:";
+            }
+        }
+    }
+
+    // 3. Fallback to BaseMsgContentLogicController delegate.
+    if (!ok) {
+        id delegate = [self logicDelegateForController:controller];
+        for (NSString *selName in @[@"openMsgSearch", @"onSearchMsg", @"OpenSearchChatHistory", @"openSearchChatHistory"]) {
+            if (BSCTInvokeVoid0(delegate, selName)) {
+                ok = YES; route = [@"delegate." stringByAppendingString:selName];
+                break;
+            }
+        }
+    }
+
+    if (routeUsed) *routeUsed = route;
+    return ok;
+}
+
 @end
 
 #if TARGET_OS_IPHONE
@@ -202,6 +310,7 @@ static const void *titleStateKey = &titleStateKey;
 @interface BSSChatTitleState : NSObject <UIGestureRecognizerDelegate>
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, weak) UIView *titleView;
+@property(nonatomic, strong) UITapGestureRecognizer *tap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *longPress;
 - (void)attachIfNeeded;
 @end
@@ -234,47 +343,76 @@ static BSSChatTitleState *titleStateFor(UIViewController *vc) {
     UIView *tv = [self resolveTitleView:vc];
     if (!tv) return;
     tv.userInteractionEnabled = YES;
-    if (self.titleView == tv && self.longPress && self.longPress.view == tv) return;
+    if (self.titleView == tv && self.tap && self.tap.view == tv && self.longPress && self.longPress.view == tv) return;
+    if (self.tap && self.tap.view) {
+        [self.tap.view removeGestureRecognizer:self.tap];
+    }
     if (self.longPress && self.longPress.view) {
         [self.longPress.view removeGestureRecognizer:self.longPress];
     }
     if (!self.longPress) {
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
-        lp.minimumPressDuration = 0.45;
+        // Telegram-style snappy long-press duration (~0.40s).
+        lp.minimumPressDuration = 0.40;
         lp.allowableMovement = 14.0;
         lp.cancelsTouchesInView = YES;
         lp.delegate = self;
         self.longPress = lp;
     }
+    if (!self.tap) {
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+        tap.numberOfTapsRequired = 1;
+        tap.numberOfTouchesRequired = 1;
+        tap.cancelsTouchesInView = YES;
+        tap.delegate = self;
+        [tap requireGestureRecognizerToFail:self.longPress];
+        self.tap = tap;
+    }
     [tv addGestureRecognizer:self.longPress];
+    [tv addGestureRecognizer:self.tap];
     self.titleView = tv;
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+- (BOOL)canTriggerOnController:(UIViewController *)vc {
     if (!titleProfileEnabled || !titleProfileEnabled()) return NO;
-    UIViewController *vc = self.controller;
     if (!vc || !vc.view.window || vc.presentedViewController) return NO;
     if (vc.navigationController && vc.navigationController.topViewController != vc) return NO;
     return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    return [self canTriggerOnController:self.controller];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     return NO;
 }
 
-- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    if (!titleProfileEnabled || !titleProfileEnabled()) return;
+- (void)handleTap:(UITapGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
     UIViewController *vc = self.controller;
-    if (!vc || !vc.view.window || vc.presentedViewController) return;
-    if (vc.navigationController && vc.navigationController.topViewController != vc) return;
-    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [feedback prepare];
+    if (![self canTriggerOnController:vc]) return;
     NSString *route = nil;
     BSSChatKind kind = [BSSChatTitleProfile chatKindForController:vc contact:nil];
     BOOL ok = [BSSChatTitleProfile openDetailForController:vc routeUsed:&route];
-    if (ok) [feedback impactOccurred];
-    [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press kind=%ld dispatched=%d route=%@", (long)kind, ok, route ?: @"none"]];
+    [BSSSettings.shared record:[NSString stringWithFormat:@"title tap kind=%ld dispatched=%d route=%@", (long)kind, ok, route ?: @"none"]];
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    UIViewController *vc = self.controller;
+    if (![self canTriggerOnController:vc]) return;
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback prepare];
+    NSString *route = nil;
+    BOOL ok = [BSSChatTitleProfile openSearchForController:vc routeUsed:&route];
+    if (ok) {
+        [feedback impactOccurred];
+        [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press search dispatched=1 route=%@", route ?: @"unknown"]];
+    } else {
+        NSString *hint = BSCTSearchSelectorHint(vc);
+        [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press search dispatched=0 hints=%@", hint]];
+    }
 }
 
 @end

@@ -14,6 +14,8 @@ typedef NS_ENUM(NSInteger, BSSChatKind) {
 + (BSSChatKind)chatKindForController:(nullable id)controller contact:(nullable id)contact;
 + (BOOL)openDetailForController:(nullable id)controller;
 + (BOOL)openDetailForController:(nullable id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed;
++ (BOOL)openSearchForController:(nullable id)controller;
++ (BOOL)openSearchForController:(nullable id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed;
 @end
 
 BOOL BSSInstallChatTitleProfile(BOOL (^enabled)(void));
