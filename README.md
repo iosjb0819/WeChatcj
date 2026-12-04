@@ -4,7 +4,7 @@
 
 | 插件 | 当前版本 | 功能 | 安装包 |
 | --- | --- | --- | --- |
-| [气泡滑动](BubbleSwipe/) | `0.2.0` | 左右滑动消息气泡执行引用等动作，引用跳转后可返回阅读位置 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/BubbleSwipe/dist/气泡滑动_0.2.0.deb) |
+| [气泡滑动](BubbleSwipe/) | `0.3.0` | 左右滑动消息气泡执行引用等动作，引用跳转后可返回阅读位置，聊天页长按顶部标题打开私聊资料页或群聊信息页 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/BubbleSwipe/dist/气泡滑动_0.3.0.deb) |
 | [小程序浮窗](FloatEight/) | `0.1.3-r2-test` | 小程序右滑到右下角即可加入微信原生浮窗，普通内容浮窗上限为 8 个 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/FloatEight/dist/local.floateight_0.1.3-r2-test_iphoneos-arm64.deb) |
 
 ## 使用前请看
@@ -17,4 +17,4 @@
 
 Gemini 接手时先读 [GEMINI.md](GEMINI.md)。两个插件各自的 `Sources/`、`Tests/` 和构建脚本都已展开，可直接查看和修改。
 
-`BubbleSwipe` 源码已更新至 `0.3.0-test`（新增聊天页长按顶部标题打开微信原生详情页：私聊打开对方资料页、群聊打开群聊信息页，返回后仍在原聊天），本机 245 项单元测试已全部通过。因当前构建环境缺少 Xcode 的 `iphoneos` SDK，尚未打出 `0.3.0` 安装包，上表保留上次已打包的 `0.2.0` 下载链接。
+`BubbleSwipe` 已更新并打包至 `0.3.0`（含 `arm64/arm64e` 通用库与 `气泡滑动_0.3.0.deb`），新增聊天页长按顶部标题打开微信原生详情页（私聊打开对方资料页、群聊打开群聊信息页，返回后仍在原聊天），本机 245 项自动化检查已通过，待真机验收。
