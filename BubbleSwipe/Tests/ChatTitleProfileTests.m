@@ -46,6 +46,36 @@ static NSUInteger checks = 0;
 }
 @end
 
+static BOOL gAllowCreateMsgSearchHelper = NO;
+static __weak id gLastCreatedHelperController = nil;
+static __weak id gLastCreatedHelperDelegate = nil;
+static NSUInteger gCreatedHelperStartCount = 0;
+
+@interface MsgSearchHelper : NSObject
+@property(nonatomic, weak) id contentsController;
+@property(nonatomic, weak) id m_delegate;
+- (instancetype)initWithContentsController:(id)controller;
+- (void)startSearch;
+@end
+
+@implementation MsgSearchHelper
+- (instancetype)initWithContentsController:(id)controller {
+    if (!gAllowCreateMsgSearchHelper) return nil;
+    if ((self = [super init])) {
+        _contentsController = controller;
+        gLastCreatedHelperController = controller;
+    }
+    return self;
+}
+- (void)setM_delegate:(id)m_delegate {
+    _m_delegate = m_delegate;
+    gLastCreatedHelperDelegate = m_delegate;
+}
+- (void)startSearch {
+    gCreatedHelperStartCount++;
+}
+@end
+
 @interface FakeLogicDelegate : NSObject
 @property(nonatomic, strong) id contact;
 @property(nonatomic, strong) id openedContact;
@@ -163,7 +193,7 @@ int main(void) {
         CHECK(![BSSChatTitleProfile openDetailForController:nil]);
         CHECK(![BSSChatTitleProfile openSearchForController:nil]);
 
-        // 2. Single chat tap -> delegate.OpenContactInfo: (primary WeChat native route)
+        // 2. Single chat tap -> delegate.OpenContactInfo:
         FakeContact *peer = [FakeContact new];
         peer.m_nsUsrName = @"wxid_alice123";
         peer.exposeIsChatroom = YES;
@@ -191,7 +221,7 @@ int main(void) {
         CHECK([route isEqualToString:@"vc.OpenContactInfo:"]);
         CHECK(singleVC.vcOpenedContact == peer);
 
-        // 4. OpenIM single chat (@openim) detected by m_nsUsrName without isChatroom
+        // 4. OpenIM single chat (@openim)
         FakeContact *openimPeer = [FakeContact new];
         openimPeer.m_nsUsrName = @"25984999999@openim";
         openimPeer.exposeIsChatroom = NO;
@@ -205,7 +235,7 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenContactInfo:"]);
         CHECK(openimDelegate.openedContact == openimPeer);
 
-        // 5. Single chat fallback to ContactInfoViewController push when no OpenContactInfo:
+        // 5. Single chat fallback to ContactInfoViewController push
         FakeFallbackOnlyVC *fallbackVC = [FakeFallbackOnlyVC new];
         fallbackVC.m_contact = peer;
         fallbackVC.navigationController = [FakeNav new];
@@ -216,7 +246,7 @@ int main(void) {
         CHECK([fallbackVC.navigationController.pushedVC isKindOfClass:ContactInfoViewController.class]);
         CHECK([(ContactInfoViewController *)fallbackVC.navigationController.pushedVC m_contact] == peer);
 
-        // 6. Exception in delegate.OpenContactInfo: falls back cleanly to ContactInfoViewController push
+        // 6. Exception in delegate.OpenContactInfo: falls back cleanly
         FakeLogicDelegate *throwingDelegate = [FakeLogicDelegate new];
         throwingDelegate.contact = peer;
         throwingDelegate.throwOnOpenContact = YES;
@@ -228,7 +258,7 @@ int main(void) {
         CHECK([route isEqualToString:@"push.ContactInfoViewController"]);
         CHECK(throwVC.navigationController.pushCount == 1);
 
-        // 7. Group chat (@chatroom) opens vc.openChatInfo: and never calls OpenContactInfo:
+        // 7. Group chat (@chatroom) opens vc.openChatInfo:
         FakeContact *group = [FakeContact new];
         group.m_nsUsrName = @"123456789@chatroom";
         group.exposeIsChatroom = YES;
@@ -247,7 +277,7 @@ int main(void) {
         CHECK(groupVC.vcOpenedContact == nil);
         CHECK(groupDelegate.openContactCount == 0);
 
-        // 8. OpenIM group chat (@im.chatroom) falls back to delegate.OpenDetailInfo when vc.openChatInfo: absent
+        // 8. OpenIM group chat (@im.chatroom) falls back to delegate.OpenDetailInfo
         FakeContact *openimGroup = [FakeContact new];
         openimGroup.m_nsUsrName = @"99887766@im.chatroom";
         openimGroup.exposeIsChatroom = NO;
@@ -262,7 +292,7 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
         CHECK(openimGroupDelegate.openDetailCount == 1);
 
-        // 9. Group detection by RoomContentLogicController class name when contact unavailable
+        // 9. Group detection by RoomContentLogicController class name
         FakeRoomContentLogicController *roomLogic = [FakeRoomContentLogicController new];
         FakeChatVC *roomOnlyVC = [FakeChatVC new];
         roomOnlyVC.m_delegate = roomLogic;
@@ -272,43 +302,42 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
         CHECK(roomLogic.openDetailCount == 1);
 
-        // 10a. Long-press search: WeChat 8.0.81 native onSearchButton:
-        FakeChatVC *btnSearchVC = [FakeChatVC new];
-        btnSearchVC.exposeVCOnSearchButton = YES;
-        btnSearchVC.exposeVCOnSearchItem = YES;
-        CHECK([BSSChatTitleProfile openSearchForController:btnSearchVC routeUsed:&route]);
-        CHECK([route isEqualToString:@"vc.onSearchButton:"]);
-        CHECK(btnSearchVC.vcOnSearchButtonCount == 1);
-        CHECK(btnSearchVC.vcOnSearchItemCount == 0);
-
-        // 10b. Long-press search: WeChat 8.0.81 native onSearchItem
-        FakeChatVC *itemSearchVC = [FakeChatVC new];
-        itemSearchVC.exposeVCOnSearchItem = YES;
-        CHECK([BSSChatTitleProfile openSearchForController:itemSearchVC routeUsed:&route]);
-        CHECK([route isEqualToString:@"vc.onSearchItem"]);
-        CHECK(itemSearchVC.vcOnSearchItemCount == 1);
-
-        // 10c. Long-press search: direct VC openMsgSearch
-        FakeChatVC *searchVC = [FakeChatVC new];
-        searchVC.exposeVCOpenMsgSearch = YES;
-        CHECK([BSSChatTitleProfile openSearchForController:searchVC routeUsed:&route]);
-        CHECK([route isEqualToString:@"vc.openMsgSearch"]);
-        CHECK(searchVC.vcOpenMsgSearchCount == 1);
-
-        // 11. Long-press search: existing m_msgSearchHelper.startSearch
+        // 10. Long-press search: existing m_msgSearchHelper.startSearch takes priority over onSearchButton:
+        gAllowCreateMsgSearchHelper = NO;
         FakeChatVC *helperVC = [FakeChatVC new];
         helperVC.m_msgSearchHelper = [FakeSearchHelper new];
+        helperVC.exposeVCOnSearchButton = YES;
         CHECK([BSSChatTitleProfile openSearchForController:helperVC routeUsed:&route]);
         CHECK([route isEqualToString:@"helper.startSearch"]);
         CHECK(helperVC.m_msgSearchHelper.startSearchCount == 1);
+        CHECK(helperVC.vcOnSearchButtonCount == 0);
 
-        // 12. Long-press search: lazy initMsgSearchHelper:1 then startSearch
+        // 11. Long-press search: lazy initMsgSearchHelper:1 then startSearch
         FakeChatVC *lazyVC = [FakeChatVC new];
         lazyVC.lazyInitHelper = YES;
+        lazyVC.exposeVCOnSearchButton = YES;
         CHECK([BSSChatTitleProfile openSearchForController:lazyVC routeUsed:&route]);
         CHECK([route isEqualToString:@"helper.startSearch"]);
         CHECK(lazyVC.lastInitScene == 1);
         CHECK(lazyVC.m_msgSearchHelper.startSearchCount == 1);
+        CHECK(lazyVC.vcOnSearchButtonCount == 0);
+
+        // 12. Long-press search: direct MsgSearchHelper creation + reuse via associated object
+        gAllowCreateMsgSearchHelper = YES;
+        gCreatedHelperStartCount = 0;
+        FakeChatVC *createVC = [FakeChatVC new];
+        createVC.exposeVCOnSearchButton = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:createVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"createdHelper.startSearch"]);
+        CHECK(gLastCreatedHelperController == createVC);
+        CHECK(gLastCreatedHelperDelegate == createVC);
+        CHECK(gCreatedHelperStartCount == 1);
+        CHECK(createVC.vcOnSearchButtonCount == 0);
+        // Second call reuses the retained MsgSearchHelper instead of recreating
+        CHECK([BSSChatTitleProfile openSearchForController:createVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"helper.startSearch"]);
+        CHECK(gCreatedHelperStartCount == 2);
+        gAllowCreateMsgSearchHelper = NO;
 
         // 13. Long-press search: helper throws -> falls back to delegate.openMsgSearch
         FakeLogicDelegate *searchDelegate = [FakeLogicDelegate new];
@@ -322,7 +351,20 @@ int main(void) {
         CHECK([route isEqualToString:@"delegate.openMsgSearch"]);
         CHECK(searchDelegate.openSearchCount == 1);
 
-        // 14. Invalid return signatures are skipped safely for both detail and search
+        // 14. Last-resort VC fallback: onSearchItem and onSearchButton:
+        FakeChatVC *itemSearchVC = [FakeChatVC new];
+        itemSearchVC.exposeVCOnSearchItem = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:itemSearchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.onSearchItem"]);
+        CHECK(itemSearchVC.vcOnSearchItemCount == 1);
+
+        FakeChatVC *btnSearchVC = [FakeChatVC new];
+        btnSearchVC.exposeVCOnSearchButton = YES;
+        CHECK([BSSChatTitleProfile openSearchForController:btnSearchVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.onSearchButton:"]);
+        CHECK(btnSearchVC.vcOnSearchButtonCount == 1);
+
+        // 15. Invalid return signatures are skipped safely
         FakeBadSigVC *badSigVC = [FakeBadSigVC new];
         badSigVC.contact = peer;
         CHECK(![BSSChatTitleProfile openDetailForController:badSigVC routeUsed:&route]);
@@ -330,7 +372,7 @@ int main(void) {
         CHECK(![BSSChatTitleProfile openSearchForController:badSigVC routeUsed:&route]);
         CHECK(route == nil);
 
-        printf("PASS: %lu chat title profile & search checks (tap detail + long-press native search, fallback, exception & signature safety)\n", (unsigned long)checks);
+        printf("PASS: %lu chat title profile & search checks (MsgSearchHelper primary, reuse, fallback, exception & signature safety)\n", (unsigned long)checks);
     }
     return 0;
 }

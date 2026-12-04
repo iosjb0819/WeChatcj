@@ -4,7 +4,7 @@
 
 ## 当前基线
 
-- BubbleSwipe `0.3.2-test` 源码已完成（当前已打包 DEB 仍为 `0.3.1`，待执行 `zsh BubbleSwipe/build.sh` 生成 `0.3.2`）：根据微信 `8.0.81` 真机诊断日志，在长按标题搜索入口中新增优先调用 `onSearchButton:` 与 `onSearchItem`（并补充 `initGetSpecialMsgSearchHelper` 与 ivar 回退），保留单击进入私聊资料页/群聊信息页及 0.40s 长按触发。
+- BubbleSwipe `0.3.3-test` 源码已完成（待执行 `zsh BubbleSwipe/build.sh` 打包）：将长按标题搜索优先切换为微信原生「查找聊天内容」（含日期、图片与视频、文件、链接等分类）的 `MsgSearchHelper` 入口（优先复用/懒加载 `m_msgSearchHelper`，无则通过 `[[MsgSearchHelper alloc] initWithContentsController:vc]` 创建并挂载代理启动），避免误跳 `onSearchButton:`。单击标题打开私聊资料页/群聊信息页保持不变。
 - FloatEight 0.1.3-r2-test 是回退后重新打包的版本。用户选择了原生动画与布局，并保留小程序右下角浮窗。请从 r2 接续。
 - 验收 `BubbleSwipe 0.3.1` 时，请在真机核对：私聊/群聊**单击**顶部标题打开对应原生详情页且返回仍在原聊天；**长按**顶部标题（约 0.40s）展开微信原生搜索页且取消返回原聊天；左上角返回按钮和右上角 `...` 保持原有行为。
 

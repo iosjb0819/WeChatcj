@@ -102,8 +102,10 @@ static BOOL BSCTPushController(id nav, id targetVC) {
     }
 }
 
+static const void *BSCTOwnedSearchHelperKey = &BSCTOwnedSearchHelperKey;
+
 static id BSCTSearchHelperForController(id controller) {
-    for (NSString *getter in @[@"getMsgSearchHelper", @"m_msgSearchHelper", @"msgSearchHelper", @"initGetSpecialMsgSearchHelper"]) {
+    for (NSString *getter in @[@"getMsgSearchHelper", @"m_msgSearchHelper", @"msgSearchHelper"]) {
         id helper = BSCTGetObject(controller, getter);
         if (helper) return helper;
     }
@@ -117,7 +119,30 @@ static id BSCTSearchHelperForController(id controller) {
             }
         }
     }
-    return nil;
+    return objc_getAssociatedObject(controller, BSCTOwnedSearchHelperKey);
+}
+
+static id BSCTCreateMsgSearchHelper(id controller) {
+    Class cls = NSClassFromString(@"MsgSearchHelper");
+    if (!cls || !controller) return nil;
+    SEL initSel = NSSelectorFromString(@"initWithContentsController:");
+    @try {
+        if (![cls instancesRespondToSelector:initSel]) return nil;
+        NSMethodSignature *sig = [cls instanceMethodSignatureForSelector:initSel];
+        if (!sig || sig.numberOfArguments != 3 || sig.methodReturnType[0] != '@' || [sig getArgumentTypeAtIndex:2][0] != '@') return nil;
+        void *rawObj = ((void *(*)(Class, SEL))objc_msgSend)(cls, @selector(alloc));
+        if (!rawObj) return nil;
+        void *rawHelper = ((void *(*)(void *, SEL, id))objc_msgSend)(rawObj, initSel, controller);
+        id helper = rawHelper ? (__bridge_transfer id)rawHelper : nil;
+        if (!helper) return nil;
+        if (!BSCTInvokeVoid1(helper, @"setM_delegate:", controller)) {
+            BSCTInvokeVoid1(helper, @"setDelegate:", controller);
+        }
+        objc_setAssociatedObject(controller, BSCTOwnedSearchHelperKey, helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return helper;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
 }
 
 #if TARGET_OS_IPHONE
@@ -261,47 +286,51 @@ static NSString *BSCTSearchSelectorHint(id target) {
     BOOL ok = NO;
     NSString *route = nil;
 
-    // 1. Direct native in-chat search entry points on BaseMsgContentViewController (confirmed on WeChat 8.0.81).
-    for (NSString *selName in @[@"onSearchButton:", @"openMsgSearch:", @"onSearchMsg:", @"onClickSearch:"]) {
-        if (BSCTInvokeVoid1(controller, selName, nil)) {
-            ok = YES; route = [@"vc." stringByAppendingString:selName];
-            break;
+    // 1. Primary native "查找聊天内容" (date/media/files/links) via MsgSearchHelper.
+    id helper = BSCTSearchHelperForController(controller);
+    BOOL createdHelper = NO;
+    if (!helper) {
+        if (BSCTInvokeVoidInt(controller, @"initMsgSearchHelper:", 1) ||
+            BSCTInvokeVoid0(controller, @"initMsgSearchHelper")) {
+            helper = BSCTSearchHelperForController(controller);
         }
     }
+    if (!helper) {
+        helper = BSCTCreateMsgSearchHelper(controller);
+        createdHelper = (helper != nil);
+    }
+    if (helper) {
+        if (BSCTInvokeVoid0(helper, @"startSearch")) {
+            ok = YES; route = createdHelper ? @"createdHelper.startSearch" : @"helper.startSearch";
+        } else if (BSCTInvokeVoid1(helper, @"startSearch:", nil)) {
+            ok = YES; route = createdHelper ? @"createdHelper.startSearch:" : @"helper.startSearch:";
+        }
+    }
+
+    // 2. Fallback to BaseMsgContentLogicController search history entry points.
     if (!ok) {
-        for (NSString *selName in @[@"onSearchItem", @"openMsgSearch", @"onSearchMsg", @"startMsgSearch", @"startSearch", @"showMsgSearch"]) {
+        id delegate = [self logicDelegateForController:controller];
+        for (NSString *selName in @[@"OpenSearchChatHistory", @"openSearchChatHistory", @"openMsgSearch", @"onSearchMsg"]) {
+            if (BSCTInvokeVoid0(delegate, selName)) {
+                ok = YES; route = [@"delegate." stringByAppendingString:selName];
+                break;
+            }
+        }
+    }
+
+    // 3. Last-resort direct VC search selectors.
+    if (!ok) {
+        for (NSString *selName in @[@"openMsgSearch", @"onSearchMsg", @"startMsgSearch", @"startSearch", @"showMsgSearch", @"onSearchItem"]) {
             if (BSCTInvokeVoid0(controller, selName)) {
                 ok = YES; route = [@"vc." stringByAppendingString:selName];
                 break;
             }
         }
     }
-
-    // 2. Native MsgSearchHelper owned by BaseMsgContentViewController (lazy-init if needed).
     if (!ok) {
-        id helper = BSCTSearchHelperForController(controller);
-        if (!helper) {
-            if (BSCTInvokeVoid0(controller, @"initGetSpecialMsgSearchHelper") ||
-                BSCTInvokeVoid0(controller, @"initMsgSearchHelper") ||
-                BSCTInvokeVoidInt(controller, @"initMsgSearchHelper:", 1)) {
-                helper = BSCTSearchHelperForController(controller);
-            }
-        }
-        if (helper) {
-            if (BSCTInvokeVoid0(helper, @"startSearch")) {
-                ok = YES; route = @"helper.startSearch";
-            } else if (BSCTInvokeVoid1(helper, @"startSearch:", nil)) {
-                ok = YES; route = @"helper.startSearch:";
-            }
-        }
-    }
-
-    // 3. Fallback to BaseMsgContentLogicController delegate.
-    if (!ok) {
-        id delegate = [self logicDelegateForController:controller];
-        for (NSString *selName in @[@"openMsgSearch", @"onSearchMsg", @"OpenSearchChatHistory", @"openSearchChatHistory"]) {
-            if (BSCTInvokeVoid0(delegate, selName)) {
-                ok = YES; route = [@"delegate." stringByAppendingString:selName];
+        for (NSString *selName in @[@"openMsgSearch:", @"onSearchMsg:", @"onClickSearch:", @"onSearchButton:"]) {
+            if (BSCTInvokeVoid1(controller, selName, nil)) {
+                ok = YES; route = [@"vc." stringByAppendingString:selName];
                 break;
             }
         }
