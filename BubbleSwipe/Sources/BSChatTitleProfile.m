@@ -1,0 +1,355 @@
+#import "BSChatTitleProfile.h"
+#import "BSSettings.h"
+#import <TargetConditionals.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#endif
+
+static id BSCTGetObject(id target, NSString *name) {
+    if (!target || !name.length) return nil;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return nil;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2 || sig.methodReturnType[0] != '@') return nil;
+        return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static BOOL BSCTGetBool(id target, NSString *name, BOOL *known) {
+    if (known) *known = NO;
+    if (!target || !name.length) return NO;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2) return NO;
+        if (strcmp(sig.methodReturnType, @encode(BOOL)) && strcmp(sig.methodReturnType, "c")) return NO;
+        if (known) *known = YES;
+        return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel);
+    } @catch (__unused NSException *e) {
+        if (known) *known = NO;
+        return NO;
+    }
+}
+
+static BOOL BSCTInvokeVoid0(id target, NSString *name) {
+    if (!target || !name.length) return NO;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2 || strcmp(sig.methodReturnType, "v")) return NO;
+        ((void (*)(id, SEL))objc_msgSend)(target, sel);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL BSCTInvokeVoid1(id target, NSString *name, id arg) {
+    if (!target || !name.length) return NO;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "v")) return NO;
+        if ([sig getArgumentTypeAtIndex:2][0] != '@') return NO;
+        ((void (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL BSCTPushController(id nav, id targetVC) {
+    if (!nav || !targetVC) return NO;
+    SEL sel = NSSelectorFromString(@"pushViewController:animated:");
+    @try {
+        if (![nav respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [nav methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 4 || strcmp(sig.methodReturnType, "v")) return NO;
+        if ([sig getArgumentTypeAtIndex:2][0] != '@') return NO;
+        const char *boolArg = [sig getArgumentTypeAtIndex:3];
+        if (strcmp(boolArg, @encode(BOOL)) && strcmp(boolArg, "c")) return NO;
+        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(nav, sel, targetVC, YES);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+@implementation BSSChatTitleProfile
+
++ (nullable id)logicDelegateForController:(id)controller {
+    if (!controller) return nil;
+    for (NSString *getter in @[@"m_delegate", @"delegate", @"getLogicController"]) {
+        id candidate = BSCTGetObject(controller, getter);
+        if (candidate && candidate != controller) return candidate;
+    }
+    return nil;
+}
+
++ (nullable id)contactForController:(id)controller {
+    if (!controller) return nil;
+    for (NSString *getter in @[@"GetContact", @"getContact", @"getChatContact", @"m_contact"]) {
+        id contact = BSCTGetObject(controller, getter);
+        if (contact) return contact;
+    }
+    id delegate = [self logicDelegateForController:controller];
+    if (delegate) {
+        for (NSString *getter in @[@"GetContact", @"getContact", @"m_contact"]) {
+            id contact = BSCTGetObject(delegate, getter);
+            if (contact) return contact;
+        }
+    }
+    return nil;
+}
+
++ (BSSChatKind)chatKindForController:(id)controller contact:(nullable id)contact {
+    if (!controller && !contact) return BSSChatKindUnknown;
+    id resolvedContact = contact ?: [self contactForController:controller];
+    if (resolvedContact) {
+        for (NSString *flag in @[@"isChatroom", @"isChatRoom"]) {
+            BOOL known = NO;
+            BOOL isRoom = BSCTGetBool(resolvedContact, flag, &known);
+            if (known) return isRoom ? BSSChatKindGroup : BSSChatKindSingle;
+        }
+        id usrName = BSCTGetObject(resolvedContact, @"m_nsUsrName");
+        if ([usrName isKindOfClass:NSString.class] && [(NSString *)usrName length] > 0) {
+            NSString *u = (NSString *)usrName;
+            if ([u hasSuffix:@"@chatroom"] || [u hasSuffix:@"@im.chatroom"]) {
+                return BSSChatKindGroup;
+            }
+            return BSSChatKindSingle;
+        }
+    }
+    id delegate = [self logicDelegateForController:controller];
+    if (delegate) {
+        NSString *clsName = NSStringFromClass([delegate class]) ?: @"";
+        if ([clsName containsString:@"RoomContentLogic"] || [clsName containsString:@"ChatRoom"]) {
+            return BSSChatKindGroup;
+        }
+    }
+    return resolvedContact ? BSSChatKindSingle : BSSChatKindUnknown;
+}
+
++ (BOOL)openDetailForController:(id)controller {
+    return [self openDetailForController:controller routeUsed:nil];
+}
+
++ (BOOL)openDetailForController:(id)controller routeUsed:(NSString * _Nullable * _Nullable)routeUsed {
+    if (routeUsed) *routeUsed = nil;
+    if (!controller) return NO;
+
+    id contact = [self contactForController:controller];
+    id delegate = [self logicDelegateForController:controller];
+    BSSChatKind kind = [self chatKindForController:controller contact:contact];
+
+    BOOL ok = NO;
+    NSString *route = nil;
+
+    if (kind == BSSChatKindGroup) {
+        if (BSCTInvokeVoid1(controller, @"openChatInfo:", nil)) {
+            ok = YES; route = @"vc.openChatInfo:";
+        } else if (BSCTInvokeVoid1(controller, @"showChatInfo:", nil)) {
+            ok = YES; route = @"vc.showChatInfo:";
+        } else if (BSCTInvokeVoid0(delegate, @"OpenDetailInfo")) {
+            ok = YES; route = @"delegate.OpenDetailInfo";
+        } else if (BSCTInvokeVoid0(delegate, @"openDetailInfo")) {
+            ok = YES; route = @"delegate.openDetailInfo";
+        } else if (BSCTInvokeVoid0(controller, @"OpenDetailInfo")) {
+            ok = YES; route = @"vc.OpenDetailInfo";
+        }
+    } else if (kind == BSSChatKindSingle && contact) {
+        if (BSCTInvokeVoid1(controller, @"OpenContactInfo:", contact)) {
+            ok = YES; route = @"vc.OpenContactInfo:";
+        } else if (BSCTInvokeVoid1(controller, @"openContactInfo:", contact)) {
+            ok = YES; route = @"vc.openContactInfo:";
+        } else if (BSCTInvokeVoid1(delegate, @"OpenContactInfo:", contact)) {
+            ok = YES; route = @"delegate.OpenContactInfo:";
+        } else if (BSCTInvokeVoid1(delegate, @"openContactInfo:", contact)) {
+            ok = YES; route = @"delegate.openContactInfo:";
+        } else {
+            Class infoClass = NSClassFromString(@"ContactInfoViewController");
+            id nav = BSCTGetObject(controller, @"navigationController");
+            if (infoClass && nav) {
+                id infoVC = [[infoClass alloc] init];
+                if (infoVC && BSCTInvokeVoid1(infoVC, @"setM_contact:", contact)) {
+                    if (BSCTPushController(nav, infoVC)) {
+                        ok = YES; route = @"push.ContactInfoViewController";
+                    }
+                }
+            }
+        }
+    }
+
+    if (routeUsed) *routeUsed = route;
+    return ok;
+}
+
+@end
+
+#if TARGET_OS_IPHONE
+
+static BOOL (^titleProfileEnabled)(void);
+static const void *titleStateKey = &titleStateKey;
+
+@interface BSSChatTitleState : NSObject <UIGestureRecognizerDelegate>
+@property(nonatomic, weak) UIViewController *controller;
+@property(nonatomic, weak) UIView *titleView;
+@property(nonatomic, strong) UILongPressGestureRecognizer *longPress;
+- (void)attachIfNeeded;
+@end
+
+static BSSChatTitleState *titleStateFor(UIViewController *vc) {
+    BSSChatTitleState *s = objc_getAssociatedObject(vc, titleStateKey);
+    if (!s) {
+        s = [BSSChatTitleState new];
+        s.controller = vc;
+        objc_setAssociatedObject(vc, titleStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return s;
+}
+
+@implementation BSSChatTitleState
+
+- (UIView *)resolveTitleView:(UIViewController *)vc {
+    UIView *tv = vc.navigationItem.titleView;
+    if ([tv isKindOfClass:UIView.class]) return tv;
+    for (NSString *getter in @[@"getTitleView", @"m_titleView"]) {
+        id alt = BSCTGetObject(vc, getter);
+        if ([alt isKindOfClass:UIView.class]) return (UIView *)alt;
+    }
+    return nil;
+}
+
+- (void)attachIfNeeded {
+    UIViewController *vc = self.controller;
+    if (!vc || !vc.isViewLoaded) return;
+    UIView *tv = [self resolveTitleView:vc];
+    if (!tv) return;
+    tv.userInteractionEnabled = YES;
+    if (self.titleView == tv && self.longPress && self.longPress.view == tv) return;
+    if (self.longPress && self.longPress.view) {
+        [self.longPress.view removeGestureRecognizer:self.longPress];
+    }
+    if (!self.longPress) {
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        lp.minimumPressDuration = 0.45;
+        lp.allowableMovement = 14.0;
+        lp.cancelsTouchesInView = YES;
+        lp.delegate = self;
+        self.longPress = lp;
+    }
+    [tv addGestureRecognizer:self.longPress];
+    self.titleView = tv;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (!titleProfileEnabled || !titleProfileEnabled()) return NO;
+    UIViewController *vc = self.controller;
+    if (!vc || !vc.view.window || vc.presentedViewController) return NO;
+    if (vc.navigationController && vc.navigationController.topViewController != vc) return NO;
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return NO;
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (!titleProfileEnabled || !titleProfileEnabled()) return;
+    UIViewController *vc = self.controller;
+    if (!vc || !vc.view.window || vc.presentedViewController) return;
+    if (vc.navigationController && vc.navigationController.topViewController != vc) return;
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback prepare];
+    NSString *route = nil;
+    BSSChatKind kind = [BSSChatTitleProfile chatKindForController:vc contact:nil];
+    BOOL ok = [BSSChatTitleProfile openDetailForController:vc routeUsed:&route];
+    if (ok) [feedback impactOccurred];
+    [BSSSettings.shared record:[NSString stringWithFormat:@"title long-press kind=%ld dispatched=%d route=%@", (long)kind, ok, route ?: @"none"]];
+}
+
+@end
+
+static BOOL BSCTValidVoidMethod(Method m, NSUInteger argc, BOOL objectArg) {
+    if (!m || method_getNumberOfArguments(m) != argc) return NO;
+    char ret[8] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    if (strcmp(ret, "v")) return NO;
+    if (objectArg && argc == 3) {
+        char arg[8] = {0};
+        method_getArgumentType(m, 2, arg, sizeof(arg));
+        if (arg[0] != '@') return NO;
+    }
+    return YES;
+}
+
+static BOOL BSCTHookVoid0(Class cls, SEL sel, void (^after)(UIViewController *)) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!BSCTValidVoidMethod(m, 2, NO)) return NO;
+    IMP orig = method_getImplementation(m);
+    class_replaceMethod(cls, sel, imp_implementationWithBlock(^(UIViewController *vc) {
+        ((void (*)(id, SEL))orig)(vc, sel);
+        after(vc);
+    }), method_getTypeEncoding(m));
+    return YES;
+}
+
+static BOOL BSCTHookVoidBool(Class cls, SEL sel, void (^after)(UIViewController *)) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!BSCTValidVoidMethod(m, 3, NO)) return NO;
+    char arg[8] = {0};
+    method_getArgumentType(m, 2, arg, sizeof(arg));
+    if (strcmp(arg, @encode(BOOL)) && strcmp(arg, "c")) return NO;
+    IMP orig = method_getImplementation(m);
+    class_replaceMethod(cls, sel, imp_implementationWithBlock(^(UIViewController *vc, BOOL flag) {
+        ((void (*)(id, SEL, BOOL))orig)(vc, sel, flag);
+        after(vc);
+    }), method_getTypeEncoding(m));
+    return YES;
+}
+
+static BOOL BSCTHookVoidObj(Class cls, SEL sel, void (^after)(UIViewController *)) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!BSCTValidVoidMethod(m, 3, YES)) return NO;
+    IMP orig = method_getImplementation(m);
+    class_replaceMethod(cls, sel, imp_implementationWithBlock(^(UIViewController *vc, id arg) {
+        ((void (*)(id, SEL, id))orig)(vc, sel, arg);
+        after(vc);
+    }), method_getTypeEncoding(m));
+    return YES;
+}
+
+BOOL BSSInstallChatTitleProfile(BOOL (^enabled)(void)) {
+    static BOOL done = NO;
+    if (done) return YES;
+    Class cls = NSClassFromString(@"BaseMsgContentViewController");
+    if (!cls) return NO;
+    titleProfileEnabled = [enabled copy];
+    void (^attach)(UIViewController *) = ^(UIViewController *vc) {
+        [titleStateFor(vc) attachIfNeeded];
+    };
+    BOOL hookedAppear = BSCTHookVoidBool(cls, @selector(viewDidAppear:), attach);
+    BOOL hookedLayout = BSCTHookVoid0(cls, @selector(viewDidLayoutSubviews), attach);
+    BSCTHookVoid0(cls, NSSelectorFromString(@"initTitleView"), attach);
+    BSCTHookVoidObj(cls, NSSelectorFromString(@"updateTitleView:"), attach);
+    done = hookedAppear || hookedLayout;
+    return done;
+}
+
+#else
+
+BOOL BSSInstallChatTitleProfile(BOOL (^enabled)(void)) {
+    (void)enabled;
+    return NO;
+}
+
+#endif

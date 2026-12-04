@@ -5,7 +5,7 @@
 #include <math.h>
 
 static NSDictionary *BSDefaults(void) {
-    return @{ @"left": @YES, @"right": @YES, @"jump": @YES,
+    return @{ @"left": @YES, @"right": @YES, @"jump": @YES, @"titleProfile": @YES,
               @"ownLeft": @1, @"peerLeft": @1, @"ownRight": @2, @"peerRight": @3 };
 }
 static BOOL BSInteger(id value, long long low, long long high) {
@@ -13,14 +13,29 @@ static BOOL BSInteger(id value, long long low, long long high) {
     double n=[value doubleValue];
     return isfinite(n) && n >= low && n <= high && n == [value longLongValue];
 }
-static BOOL BSValidValues(id values) {
-    if (![values isKindOfClass:NSDictionary.class] || [values count] != BSDefaults().count) return NO;
-    for (NSString *key in BSDefaults()) {
-        BOOL toggle=[@[@"left",@"right",@"jump"] containsObject:key];
-        if (!BSInteger(values[key],0,toggle?1:3)) return NO;
-        if ([key hasPrefix:@"peer"] && [values[key] integerValue]==2) return NO;
+static NSDictionary *BSNormalizeValues(id values) {
+    if (![values isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *defaults=BSDefaults();
+    NSArray *required=@[@"left",@"right",@"jump",@"ownLeft",@"peerLeft",@"ownRight",@"peerRight"];
+    for (NSString *key in values) {
+        if (!defaults[key]) return nil;
     }
-    return YES;
+    NSMutableDictionary *merged=[NSMutableDictionary dictionaryWithCapacity:defaults.count];
+    for (NSString *key in defaults) {
+        id v=values[key];
+        if (!v) {
+            if ([required containsObject:key]) return nil;
+            v=defaults[key];
+        }
+        BOOL toggle=[@[@"left",@"right",@"jump",@"titleProfile"] containsObject:key];
+        if (!BSInteger(v,0,toggle?1:3)) return nil;
+        if ([key hasPrefix:@"peer"] && [v integerValue]==2) return nil;
+        merged[key]=v;
+    }
+    return [merged copy];
+}
+static BOOL BSValidValues(id values) {
+    return BSNormalizeValues(values)!=nil;
 }
 static BOOL BSMissing(NSError *error) {
     return [error.domain isEqual:NSCocoaErrorDomain] && error.code==NSFileReadNoSuchFileError;
@@ -100,7 +115,7 @@ static BOOL BSMissing(NSError *error) {
         if (best) {
             unsigned long long rev=[best[@"revision"] unsignedLongLongValue];
             // Never roll a running process back to an older disk snapshot.
-            if (rev>=self.revision) { self.values=best[@"values"]; self.revision=rev; }
+            if (rev>=self.revision) { self.values=BSNormalizeValues(best[@"values"]); self.revision=rev; }
             self.available=YES;
             self.status=(a && b && [a isEqual:b])?@"配置已读取":@"已从可用副本读取配置";
             [self record:[NSString stringWithFormat:@"load revision=%llu redundancy=%d",self.revision,a && b && [a isEqual:b]]];

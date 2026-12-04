@@ -7,6 +7,7 @@
 #import "BSMotion.h"
 #import "BSVersion.h"
 #import "BSReadingReturn.h"
+#import "BSChatTitleProfile.h"
 #include <math.h>
 
 // Signing tools can assign any bundle ID to a cloned WeChat. Identify the
@@ -149,26 +150,26 @@ static UITableViewCell *BSSettingsCell(void) {
 @implementation BSSPanel
 - (void)viewDidLoad {[super viewDidLoad];self.title=@"气泡滑动";}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {return 3;}
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {return section<2?3:2;}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {return 3;}
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {return @[@"左滑",@"右滑",@""][section];}
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
     if (section!=2) return nil;
-    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。":BSSSettings.shared.status;
+    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。长按聊天顶部标题可打开私聊资料页或群聊信息页。":BSSSettings.shared.status;
 }
 - (NSString *)key:(NSIndexPath *)p {
-    if (p.section==2) return @"jump";
+    if (p.section==2) return p.row==0?@"jump":@"titleProfile";
     return (p.section==0?@[@"left",@"ownLeft",@"peerLeft"]:@[@"right",@"ownRight",@"peerRight"])[p.row];
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)p {
     UITableViewCell *c=BSSettingsCell();
-    if (p.section==2 && p.row==1) {
+    if (p.section==2 && p.row==2) {
         c.textLabel.text=@"配置与诊断";c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
         if (!BSSSettings.shared.available) c.detailTextLabel.text=@"读取异常";
         return c;
     }
     NSString *key=[self key:p];
-    if (p.row==0) {
-        c.textLabel.text=p.section==2?@"引用跳转与阅读返回":p.section==0?@"启用左滑手势":@"启用右滑手势";
+    if (p.section==2 || p.row==0) {
+        c.textLabel.text=p.section==2?(p.row==0?@"引用跳转与阅读返回":@"长按标题打开详情页"):p.section==0?@"启用左滑手势":@"启用右滑手势";
         UISwitch *sw=[UISwitch new];sw.on=[BSSSettings.shared.values[key] boolValue];sw.accessibilityIdentifier=key;sw.enabled=BSSSettings.shared.available;
         [sw addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];c.accessoryView=sw;c.selectionStyle=UITableViewCellSelectionStyleNone;
     } else {
@@ -184,10 +185,10 @@ static UITableViewCell *BSSettingsCell(void) {
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)p {
     [tv deselectRowAtIndexPath:p animated:YES];
-    if (p.section==2 && p.row==1) {
+    if (p.section==2 && p.row==2) {
         [self.navigationController pushViewController:[BSSDiagnosticsPanel new] animated:YES];return;
     }
-    if (p.row==0 || !BSSSettings.shared.available) return;
+    if (p.section==2 || p.row==0 || !BSSSettings.shared.available) return;
     NSString *key=[self key:p];
     UIAlertController *a=[UIAlertController alertControllerWithTitle:@"滑动后的动作" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     for (NSNumber *n in p.row==1?@[@0,@1,@2,@3]:@[@0,@1,@3]) {
@@ -535,6 +536,7 @@ static BOOL BSHookTap(Class cls,NSString *name,BOOL (^intercept)(id,id)) {
     class_replaceMethod(cls,sel,replacement,method_getTypeEncoding(m));return YES;
 }
 static BOOL BSJumpEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"jump"] boolValue];}
+static BOOL BSTitleProfileEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"titleProfile"] boolValue];}
 static BOOL BSJumpCell(UIView *cell) {
     id model=BSGet(cell,@"viewModel"),wrap=BSGet(model,@"messageWrap");
     id referred=BSGet(wrap,@"referingMessageWrap");
@@ -566,6 +568,7 @@ static BOOL BSJumpCell(UIView *cell) {
     BOOL registered=[self.registration tryRegister];
     BSRefreshBackGuards();
     BSSInstallReadingReturn(^BOOL{return BSJumpEnabled();});
+    BSSInstallChatTitleProfile(^BOOL{return BSTitleProfileEnabled();});
     if (!self.backInstallHook) {
         // WCPulse's UIView accessor is called when a new page-return pan is
         // installed. Refresh after its delegate and view have been configured.

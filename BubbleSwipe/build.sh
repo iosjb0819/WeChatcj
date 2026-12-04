@@ -15,8 +15,10 @@ build/GestureGateTests
 build/MotionTests
 "$CLANG" -isysroot "$MACSDK" -fobjc-arc -Wall -Wextra -Werror -I Sources -framework Foundation Sources/BSReadingHistory.m Tests/ReadingHistoryTests.m -o build/ReadingHistoryTests
 build/ReadingHistoryTests
+"$CLANG" -isysroot "$MACSDK" -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter -I Sources -framework Foundation Sources/BSSettings.m Sources/BSChatTitleProfile.m Tests/ChatTitleProfileTests.m -o build/ChatTitleProfileTests
+build/ChatTitleProfileTests
 for ARCH in arm64 arm64e; do
-  "$CLANG" -target "$ARCH-apple-ios15.0" -isysroot "$IOSSDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-deprecated-declarations -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -install_name @rpath/BubbleSwipe.dylib Sources/BSSettings.m Sources/BSPluginRegistration.m Sources/BSGestureGate.m Sources/BSReadingHistory.m Sources/BSReadingReturn.m Sources/BubbleSwipe.m -o "build/BubbleSwipe-$ARCH.dylib"
+  "$CLANG" -target "$ARCH-apple-ios15.0" -isysroot "$IOSSDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-deprecated-declarations -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -install_name @rpath/BubbleSwipe.dylib Sources/BSSettings.m Sources/BSPluginRegistration.m Sources/BSGestureGate.m Sources/BSReadingHistory.m Sources/BSReadingReturn.m Sources/BSChatTitleProfile.m Sources/BubbleSwipe.m -o "build/BubbleSwipe-$ARCH.dylib"
 done
 xcrun lipo -create build/BubbleSwipe-arm64.dylib build/BubbleSwipe-arm64e.dylib -output dist/BubbleSwipe.dylib
 python3 package.py

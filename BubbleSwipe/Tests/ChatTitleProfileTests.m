@@ -1,0 +1,241 @@
+#import <Foundation/Foundation.h>
+#import "BSChatTitleProfile.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static NSUInteger checks = 0;
+#define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+@interface FakeContact : NSObject
+@property(nonatomic, copy) NSString *m_nsUsrName;
+@property(nonatomic) BOOL chatroomFlag;
+@property(nonatomic) BOOL exposeIsChatroom;
+@end
+
+@implementation FakeContact
+- (BOOL)isChatroom { return self.chatroomFlag; }
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(isChatroom)) return self.exposeIsChatroom;
+    return [super respondsToSelector:aSelector];
+}
+@end
+
+@interface FakeContactInfoVC : NSObject
+@property(nonatomic, strong) id m_contact;
+@end
+@implementation FakeContactInfoVC
+@end
+
+@interface FakeNav : NSObject
+@property(nonatomic, strong) id pushedVC;
+@property(nonatomic) BOOL pushedAnimated;
+@property(nonatomic) NSUInteger pushCount;
+- (void)pushViewController:(id)vc animated:(BOOL)animated;
+@end
+@implementation FakeNav
+- (void)pushViewController:(id)vc animated:(BOOL)animated {
+    self.pushedVC = vc;
+    self.pushedAnimated = animated;
+    self.pushCount++;
+}
+@end
+
+@interface FakeLogicDelegate : NSObject
+@property(nonatomic, strong) id contact;
+@property(nonatomic, strong) id openedContact;
+@property(nonatomic) NSUInteger openContactCount;
+@property(nonatomic) NSUInteger openDetailCount;
+@property(nonatomic) BOOL throwOnOpenContact;
+- (id)GetContact;
+- (void)OpenContactInfo:(id)contact;
+- (void)OpenDetailInfo;
+@end
+
+@implementation FakeLogicDelegate
+- (id)GetContact { return self.contact; }
+- (void)OpenContactInfo:(id)contact {
+    if (self.throwOnOpenContact) @throw [NSException exceptionWithName:@"TestException" reason:@"boom" userInfo:nil];
+    self.openedContact = contact;
+    self.openContactCount++;
+}
+- (void)OpenDetailInfo { self.openDetailCount++; }
+@end
+
+@interface FakeRoomContentLogicController : FakeLogicDelegate
+@end
+@implementation FakeRoomContentLogicController
+@end
+
+@interface FakeChatVC : NSObject
+@property(nonatomic, strong) id contact;
+@property(nonatomic, strong) id m_delegate;
+@property(nonatomic, strong) FakeNav *navigationController;
+@property(nonatomic) BOOL exposeVCOpenContact;
+@property(nonatomic) BOOL exposeVCOpenChatInfo;
+@property(nonatomic, strong) id vcOpenedContact;
+@property(nonatomic) NSUInteger vcOpenChatInfoCount;
+- (id)GetContact;
+- (void)OpenContactInfo:(id)contact;
+- (void)openChatInfo:(id)sender;
+@end
+
+@implementation FakeChatVC
+- (id)GetContact { return self.contact; }
+- (void)OpenContactInfo:(id)contact { self.vcOpenedContact = contact; }
+- (void)openChatInfo:(id)sender { (void)sender; self.vcOpenChatInfoCount++; }
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(OpenContactInfo:)) return self.exposeVCOpenContact;
+    if (aSelector == @selector(openChatInfo:)) return self.exposeVCOpenChatInfo;
+    return [super respondsToSelector:aSelector];
+}
+@end
+
+@interface ContactInfoViewController : NSObject
+@property(nonatomic, strong) id m_contact;
+@end
+@implementation ContactInfoViewController
+@end
+
+@interface FakeFallbackOnlyVC : NSObject
+@property(nonatomic, strong) id m_contact;
+@property(nonatomic, strong) FakeNav *navigationController;
+@end
+@implementation FakeFallbackOnlyVC
+@end
+
+@interface FakeBadSigVC : NSObject
+@property(nonatomic, strong) id contact;
+- (id)GetContact;
+- (NSInteger)OpenContactInfo:(id)contact;
+@end
+@implementation FakeBadSigVC
+- (id)GetContact { return self.contact; }
+- (NSInteger)OpenContactInfo:(id)contact { (void)contact; return 42; }
+@end
+
+int main(void) {
+    @autoreleasepool {
+        // 1. Nil safety
+        CHECK([BSSChatTitleProfile contactForController:nil] == nil);
+        CHECK([BSSChatTitleProfile chatKindForController:nil contact:nil] == BSSChatKindUnknown);
+        CHECK(![BSSChatTitleProfile openDetailForController:nil]);
+
+        // 2. Single chat via delegate.OpenContactInfo: (primary WeChat native route)
+        FakeContact *peer = [FakeContact new];
+        peer.m_nsUsrName = @"wxid_alice123";
+        peer.exposeIsChatroom = YES;
+        peer.chatroomFlag = NO;
+        FakeLogicDelegate *delegate = [FakeLogicDelegate new];
+        delegate.contact = peer;
+        FakeChatVC *singleVC = [FakeChatVC new];
+        singleVC.contact = peer;
+        singleVC.m_delegate = delegate;
+        singleVC.exposeVCOpenContact = NO;
+        singleVC.exposeVCOpenChatInfo = YES;
+
+        CHECK([BSSChatTitleProfile contactForController:singleVC] == peer);
+        CHECK([BSSChatTitleProfile chatKindForController:singleVC contact:nil] == BSSChatKindSingle);
+        NSString *route = nil;
+        CHECK([BSSChatTitleProfile openDetailForController:singleVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"delegate.OpenContactInfo:"]);
+        CHECK(delegate.openedContact == peer);
+        CHECK(delegate.openContactCount == 1);
+        CHECK(singleVC.vcOpenChatInfoCount == 0); // Must NOT open chat info in single chat
+
+        // 3. Single chat via vc.OpenContactInfo: when exposed directly on VC
+        singleVC.exposeVCOpenContact = YES;
+        CHECK([BSSChatTitleProfile openDetailForController:singleVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.OpenContactInfo:"]);
+        CHECK(singleVC.vcOpenedContact == peer);
+
+        // 4. OpenIM single chat (@openim) detected by m_nsUsrName without isChatroom
+        FakeContact *openimPeer = [FakeContact new];
+        openimPeer.m_nsUsrName = @"25984999999@openim";
+        openimPeer.exposeIsChatroom = NO;
+        FakeLogicDelegate *openimDelegate = [FakeLogicDelegate new];
+        openimDelegate.contact = openimPeer;
+        FakeChatVC *openimVC = [FakeChatVC new];
+        openimVC.m_delegate = openimDelegate;
+        CHECK([BSSChatTitleProfile contactForController:openimVC] == openimPeer);
+        CHECK([BSSChatTitleProfile chatKindForController:openimVC contact:nil] == BSSChatKindSingle);
+        CHECK([BSSChatTitleProfile openDetailForController:openimVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"delegate.OpenContactInfo:"]);
+        CHECK(openimDelegate.openedContact == openimPeer);
+
+        // 5. Single chat fallback to ContactInfoViewController push when no OpenContactInfo:
+        FakeFallbackOnlyVC *fallbackVC = [FakeFallbackOnlyVC new];
+        fallbackVC.m_contact = peer;
+        fallbackVC.navigationController = [FakeNav new];
+        CHECK([BSSChatTitleProfile openDetailForController:fallbackVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"push.ContactInfoViewController"]);
+        CHECK(fallbackVC.navigationController.pushCount == 1);
+        CHECK(fallbackVC.navigationController.pushedAnimated);
+        CHECK([fallbackVC.navigationController.pushedVC isKindOfClass:ContactInfoViewController.class]);
+        CHECK([(ContactInfoViewController *)fallbackVC.navigationController.pushedVC m_contact] == peer);
+
+        // 6. Exception in delegate.OpenContactInfo: falls back cleanly to ContactInfoViewController push
+        FakeLogicDelegate *throwingDelegate = [FakeLogicDelegate new];
+        throwingDelegate.contact = peer;
+        throwingDelegate.throwOnOpenContact = YES;
+        FakeChatVC *throwVC = [FakeChatVC new];
+        throwVC.contact = peer;
+        throwVC.m_delegate = throwingDelegate;
+        throwVC.navigationController = [FakeNav new];
+        CHECK([BSSChatTitleProfile openDetailForController:throwVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"push.ContactInfoViewController"]);
+        CHECK(throwVC.navigationController.pushCount == 1);
+
+        // 7. Group chat (@chatroom) opens vc.openChatInfo: and never calls OpenContactInfo:
+        FakeContact *group = [FakeContact new];
+        group.m_nsUsrName = @"123456789@chatroom";
+        group.exposeIsChatroom = YES;
+        group.chatroomFlag = YES;
+        FakeLogicDelegate *groupDelegate = [FakeLogicDelegate new];
+        groupDelegate.contact = group;
+        FakeChatVC *groupVC = [FakeChatVC new];
+        groupVC.contact = group;
+        groupVC.m_delegate = groupDelegate;
+        groupVC.exposeVCOpenChatInfo = YES;
+        groupVC.exposeVCOpenContact = YES;
+        CHECK([BSSChatTitleProfile chatKindForController:groupVC contact:nil] == BSSChatKindGroup);
+        CHECK([BSSChatTitleProfile openDetailForController:groupVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"vc.openChatInfo:"]);
+        CHECK(groupVC.vcOpenChatInfoCount == 1);
+        CHECK(groupVC.vcOpenedContact == nil);
+        CHECK(groupDelegate.openContactCount == 0);
+
+        // 8. OpenIM group chat (@im.chatroom) falls back to delegate.OpenDetailInfo when vc.openChatInfo: absent
+        FakeContact *openimGroup = [FakeContact new];
+        openimGroup.m_nsUsrName = @"99887766@im.chatroom";
+        openimGroup.exposeIsChatroom = NO;
+        FakeLogicDelegate *openimGroupDelegate = [FakeLogicDelegate new];
+        openimGroupDelegate.contact = openimGroup;
+        FakeChatVC *openimGroupVC = [FakeChatVC new];
+        openimGroupVC.contact = openimGroup;
+        openimGroupVC.m_delegate = openimGroupDelegate;
+        openimGroupVC.exposeVCOpenChatInfo = NO;
+        CHECK([BSSChatTitleProfile chatKindForController:openimGroupVC contact:nil] == BSSChatKindGroup);
+        CHECK([BSSChatTitleProfile openDetailForController:openimGroupVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
+        CHECK(openimGroupDelegate.openDetailCount == 1);
+
+        // 9. Group detection by RoomContentLogicController class name when contact unavailable
+        FakeRoomContentLogicController *roomLogic = [FakeRoomContentLogicController new];
+        FakeChatVC *roomOnlyVC = [FakeChatVC new];
+        roomOnlyVC.m_delegate = roomLogic;
+        roomOnlyVC.exposeVCOpenChatInfo = NO;
+        CHECK([BSSChatTitleProfile chatKindForController:roomOnlyVC contact:nil] == BSSChatKindGroup);
+        CHECK([BSSChatTitleProfile openDetailForController:roomOnlyVC routeUsed:&route]);
+        CHECK([route isEqualToString:@"delegate.OpenDetailInfo"]);
+        CHECK(roomLogic.openDetailCount == 1);
+
+        // 10. Invalid return signature is skipped safely
+        FakeBadSigVC *badSigVC = [FakeBadSigVC new];
+        badSigVC.contact = peer;
+        CHECK(![BSSChatTitleProfile openDetailForController:badSigVC routeUsed:&route]);
+        CHECK(route == nil);
+
+        printf("PASS: %lu chat title profile checks (single/group/OpenIM detection, dispatch priority, fallback push, exception & signature safety)\n", (unsigned long)checks);
+    }
+    return 0;
+}
