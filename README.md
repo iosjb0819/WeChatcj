@@ -5,12 +5,12 @@
 | 插件 | 当前版本 | 功能 | 安装包 |
 | --- | --- | --- | --- |
 | [气泡滑动](BubbleSwipe/) | `0.3.4` | 左右滑动消息气泡执行引用等动作，引用跳转后可返回阅读位置，聊天页单击顶部标题打开私聊资料页或群聊信息页，长按展开「快速搜索聊天内容」 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/BubbleSwipe/dist/气泡滑动_0.3.4.deb) |
-| [小程序浮窗](FloatEight/) | `0.1.3-r2-test` | 小程序右滑到右下角即可加入微信原生浮窗，普通内容浮窗上限为 8 个 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/FloatEight/dist/local.floateight_0.1.3-r2-test_iphoneos-arm64.deb) |
+| [小程序浮窗](FloatEight/) | `0.1.4-test` | 小程序右滑到右下角即可加入微信原生浮窗，普通内容浮窗上限为 8 个 | [下载 DEB](https://raw.githubusercontent.com/iosjb0819/WeChatcj/main/FloatEight/dist/local.floateight_0.1.4-test_iphoneos-arm64.deb) |
 
 ## 使用前请看
 
 - **气泡滑动**的设置入口在微信「我 → 插件 → 气泡滑动」。设置入口依赖单独提供的 `wcplugins.dylib`。历史文档中保留了旧版文件名，当前包以本页为准。阅读位置功能的操作和验证范围见[功能说明](BubbleSwipe/READING_RETURN.md)。
-- **小程序浮窗**默认生效，适配目标为微信 8.0.79 和 8.0.80。这个版本保留微信原生布局和动画。本版的 94 项 Hook 模拟检查已通过，小程序手势的模拟器测试和本版真机验证仍待完成。
+- **小程序浮窗**默认生效，适配微信 8.0.79 / 8.0.80 / 8.0.81 及后续 8.0.x。保留微信原生液态玻璃布局与动画，本版 98 项本机检查已通过，微信 8.0.81 真机验证普通浮窗 8 个上限与小程序右下角浮窗均正常。
 - 两个 DEB 都用于已有的 iOS 微信插件签名安装流程。用签名工具更新时，每个插件选择对应 DEB 或同目录下的 dylib 其中一种，并移除该插件的旧版本。各项目的 `dist/` 也保留了发布时的源码 ZIP 和 SHA-256 校验清单。
 
 ## 接着开发

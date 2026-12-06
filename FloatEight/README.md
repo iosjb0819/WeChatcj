@@ -10,7 +10,7 @@
 
 ## 安装
 
-LCSign 删除旧版 FloatEight 后，注入 dist/local.floateight_0.1.3-r2-test_iphoneos-arm64.deb 或 dist/FloatEight.dylib，二选一，不重复注入。重新签名安装。无需修改微信 Info.plist，也不依赖其他插件。
+LCSign 删除旧版 FloatEight 后，注入 dist/local.floateight_0.1.4-test_iphoneos-arm64.deb 或 dist/FloatEight.dylib，二选一，不重复注入。重新签名安装。无需修改微信 Info.plist，也不依赖其他插件。
 
 ## 多开修复
 
