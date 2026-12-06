@@ -2,7 +2,7 @@ from pathlib import Path
 import io,tarfile,hashlib,json,zipfile,re
 root=Path(__file__).resolve().parent
 out=root/'dist'
-version='0.1.3-r2-test'
+version='0.1.4-test'
 def tgz(entries):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w:gz') as t:
@@ -13,7 +13,7 @@ control=f'''Package: local.floateight
 Name: FloatEight
 Version: {version}
 Architecture: iphoneos-arm64
-Description: Native content floating window capacity 8 for WeChat 8.0.79/8.0.80, mini-program corner swipe floats; device testing required.
+Description: Native content floating window capacity 8 for WeChat 8.0.79+ (including 8.0.81), mini-program corner swipe floats; device testing required.
 Maintainer: Local Build
 Section: Tweaks
 '''.encode()

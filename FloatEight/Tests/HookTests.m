@@ -56,8 +56,12 @@ int main(void){@autoreleasepool{
     [host removeObjectForKey:@"CFBundleIdentifier"];CHECK(FEIsSupportedHost(host));
     host[@"CFBundleShortVersionString"]=@"8.0.80";CHECK(FEIsSupportedHost(host));
     host[@"CFBundleIdentifier"]=@"com.example.myclone";CHECK(FEIsSupportedHost(host));
-    host[@"CFBundleShortVersionString"]=@"8.0.81";CHECK(!FEIsSupportedHost(host));
+    host[@"CFBundleShortVersionString"]=@"8.0.81";CHECK(FEIsSupportedHost(host));
+    host[@"CFBundleShortVersionString"]=@"8.0.82";CHECK(FEIsSupportedHost(host));
     host[@"CFBundleShortVersionString"]=@"8.0.78";CHECK(!FEIsSupportedHost(host));
+    host[@"CFBundleShortVersionString"]=@"7.0.99";CHECK(!FEIsSupportedHost(host));
+    host[@"CFBundleShortVersionString"]=@"9.0.0";CHECK(!FEIsSupportedHost(host));
+    host[@"CFBundleShortVersionString"]=@"8.0.81-beta";CHECK(!FEIsSupportedHost(host));
     host[@"CFBundleShortVersionString"]=@"8.0.79";host[@"CFBundleExecutable"]=@"OtherApp";CHECK(!FEIsSupportedHost(host));
     host[@"CFBundleExecutable"]=@"WeChat";host[@"NSExtension"]=@{};CHECK(!FEIsSupportedHost(host));
     CHECK(!FEIsSupportedHost(@{}));
