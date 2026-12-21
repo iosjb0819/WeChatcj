@@ -12,9 +12,16 @@ static NSUInteger checks = 0;
     } \
 } while (0)
 
+@interface MockFont : NSObject
+@property(nonatomic, assign) double pointSize;
+@end
+@implementation MockFont
+@end
+
 @interface MockLabel : NSObject
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic, assign) BOOL isHidden;
+@property(nonatomic, strong) MockFont *font;
 @property(nonatomic, copy) NSArray *subviews;
 @end
 @implementation MockLabel
@@ -50,6 +57,8 @@ static NSUInteger checks = 0;
 @end
 
 @interface MockChatController : NSObject
+@property(nonatomic, strong) MockNavItem *navigationItem;
+@property(nonatomic, copy) NSString *title;
 @property(nonatomic, strong) MockNavController *navigationController;
 @property(nonatomic, strong) MockTabController *tabBarController;
 @end
@@ -130,14 +139,46 @@ int main(void) {
         CHECK([BSSChatSyncStatus stateFromMainController:mainVC sourceUsed:&source] == BSSChatSyncStateReceiving);
         CHECK([source isEqualToString:@"vc.m_nsTitle"]);
 
-        // 4. Locating NewMainFrameViewController from chat controller's navigation stack
+        // 4. Primary peer title extraction (largest-font label wins over smaller "换铃声" pill)
         MockChatController *chatVC = [MockChatController new];
+        chatVC.navigationItem = [MockNavItem new];
+        MockLabel *chatTitleContainer = [MockLabel new];
+        MockLabel *ringtonePill = [MockLabel new];
+        ringtonePill.text = @"换铃声";
+        MockFont *smallFont = [MockFont new]; smallFont.pointSize = 11.0;
+        ringtonePill.font = smallFont;
+
+        MockLabel *peerNameLabel = [MockLabel new];
+        peerNameLabel.text = @"何美";
+        MockFont *largeFont = [MockFont new]; largeFont.pointSize = 17.0;
+        peerNameLabel.font = largeFont;
+
+        MockLabel *hiddenName = [MockLabel new];
+        hiddenName.text = @"隐藏大标题";
+        hiddenName.isHidden = YES;
+        MockFont *hugeFont = [MockFont new]; hugeFont.pointSize = 24.0;
+        hiddenName.font = hugeFont;
+
+        chatTitleContainer.subviews = @[ringtonePill, hiddenName, peerNameLabel];
+        chatVC.navigationItem.titleView = chatTitleContainer;
+        CHECK([[BSSChatSyncStatus primaryTitleFromController:chatVC] isEqualToString:@"何美"]);
+
+        // Fallback to navigationItem.title / vc.title when titleView has no valid name
+        chatVC.navigationItem.titleView = nil;
+        chatVC.navigationItem.title = @"工作群(18)";
+        CHECK([[BSSChatSyncStatus primaryTitleFromController:chatVC] isEqualToString:@"工作群(18)"]);
+
+        chatVC.navigationItem.title = @"收取中...";
+        chatVC.title = @"客户A";
+        CHECK([[BSSChatSyncStatus primaryTitleFromController:chatVC] isEqualToString:@"客户A"]);
+
+        // 5. Locating NewMainFrameViewController from chat controller's navigation stack
         MockNavController *nav = [MockNavController new];
         nav.viewControllers = @[mainVC, chatVC];
         chatVC.navigationController = nav;
         CHECK([BSSChatSyncStatus findMainControllerFromChatController:chatVC] == mainVC);
 
-        // 5. Locating NewMainFrameViewController via tabBarController when chat is on another stack
+        // 6. Locating NewMainFrameViewController via tabBarController when chat is on another stack
         MockNavController *otherNav = [MockNavController new];
         otherNav.viewControllers = @[chatVC];
         MockNavController *tab0Nav = [MockNavController new];
@@ -151,6 +192,7 @@ int main(void) {
         // Nil safety
         CHECK([BSSChatSyncStatus findMainControllerFromChatController:nil] == nil);
         CHECK([BSSChatSyncStatus stateFromMainController:nil sourceUsed:nil] == BSSChatSyncStateIdle);
+        CHECK([BSSChatSyncStatus primaryTitleFromController:nil] == nil);
 
         printf("PASS: %lu chat sync status checks\n", (unsigned long)checks);
     }

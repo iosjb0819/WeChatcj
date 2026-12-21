@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <math.h>
 #if TARGET_OS_IPHONE
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #endif
 
@@ -38,6 +39,30 @@ static BOOL BSCSGetBool(id target, NSString *name, BOOL *known) {
     }
 }
 
+static double BSCSGetDouble(id target, NSString *name, BOOL *known) {
+    if (known) *known = NO;
+    if (!target || !name.length) return 0.0;
+    SEL sel = NSSelectorFromString(name);
+    @try {
+        if (![target respondsToSelector:sel]) return 0.0;
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2) return 0.0;
+        const char *ret = sig.methodReturnType;
+        if (!strcmp(ret, @encode(double))) {
+            if (known) *known = YES;
+            return ((double (*)(id, SEL))objc_msgSend)(target, sel);
+        }
+        if (!strcmp(ret, @encode(float))) {
+            if (known) *known = YES;
+            return (double)((float (*)(id, SEL))objc_msgSend)(target, sel);
+        }
+        return 0.0;
+    } @catch (__unused NSException *e) {
+        if (known) *known = NO;
+        return 0.0;
+    }
+}
+
 static BOOL BSCSContainsAny(NSString *text, NSArray<NSString *> *tokens) {
     for (NSString *token in tokens) {
         if ([text rangeOfString:token options:NSCaseInsensitiveSearch].location != NSNotFound) {
@@ -53,6 +78,35 @@ static BOOL BSCSIsMainFrameController(id obj) {
     return [name isEqualToString:@"NewMainFrameViewController"] ||
            [name isEqualToString:@"MainFrameViewController"] ||
            [name containsString:@"MainFrameViewController"];
+}
+
+static NSString *BSCSExtractTextFromNode(id node) {
+    for (NSString *getter in @[@"text", @"title", @"m_nsTitle"]) {
+        id raw = BSCSGetObject(node, getter);
+        if ([raw isKindOfClass:NSString.class]) {
+            NSString *trimmed = [(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (trimmed.length > 0) return trimmed;
+        }
+    }
+    id attrText = BSCSGetObject(node, @"attributedText");
+    if ([attrText isKindOfClass:NSAttributedString.class]) {
+        NSString *trimmed = [[(NSAttributedString *)attrText string] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length > 0) return trimmed;
+    }
+    return nil;
+}
+
+static double BSCSFontPointSizeForNode(id node) {
+    id font = BSCSGetObject(node, @"font");
+    if (font) {
+        BOOL known = NO;
+        double pt = BSCSGetDouble(font, @"pointSize", &known);
+        if (known && pt > 0.0) return pt;
+    }
+    BOOL directKnown = NO;
+    double directPt = BSCSGetDouble(node, @"fontPointSize", &directKnown);
+    if (directKnown && directPt > 0.0) return directPt;
+    return 0.0;
 }
 
 static BSSChatSyncState BSCSStateFromViewTree(id rootView) {
@@ -72,16 +126,9 @@ static BSSChatSyncState BSCSStateFromViewTree(id rootView) {
         if ([node isKindOfClass:UIView.class] && ((UIView *)node).alpha <= 0.01) continue;
 #endif
 
-        for (NSString *getter in @[@"text", @"title", @"m_nsTitle"]) {
-            id raw = BSCSGetObject(node, getter);
-            if ([raw isKindOfClass:NSString.class]) {
-                BSSChatSyncState st = [BSSChatSyncStatus stateFromTitleText:(NSString *)raw];
-                if (st != BSSChatSyncStateIdle) return st;
-            }
-        }
-        id attrText = BSCSGetObject(node, @"attributedText");
-        if ([attrText isKindOfClass:NSAttributedString.class]) {
-            BSSChatSyncState st = [BSSChatSyncStatus stateFromTitleText:[(NSAttributedString *)attrText string]];
+        NSString *text = BSCSExtractTextFromNode(node);
+        if (text.length > 0) {
+            BSSChatSyncState st = [BSSChatSyncStatus stateFromTitleText:text];
             if (st != BSSChatSyncStateIdle) return st;
         }
         id titleLabel = BSCSGetObject(node, @"titleLabel");
@@ -96,6 +143,48 @@ static BSSChatSyncState BSCSStateFromViewTree(id rootView) {
         }
     }
     return BSSChatSyncStateIdle;
+}
+
+static NSString *BSCSPrimaryTitleFromViewTree(id rootView) {
+    if (!rootView) return nil;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:rootView];
+    NSUInteger visited = 0;
+    NSString *bestText = nil;
+    double bestFontSize = -1.0;
+
+    while (queue.count > 0 && visited < 28) {
+        id node = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+
+        BOOL hiddenKnown = NO;
+        BOOL isHidden = BSCSGetBool(node, @"isHidden", &hiddenKnown);
+        if (hiddenKnown && isHidden) continue;
+
+#if TARGET_OS_IPHONE
+        if ([node isKindOfClass:UIView.class] && ((UIView *)node).alpha <= 0.01) continue;
+#endif
+
+        NSString *text = BSCSExtractTextFromNode(node);
+        if (text.length > 0 && [BSSChatSyncStatus stateFromTitleText:text] == BSSChatSyncStateIdle) {
+            double pt = BSCSFontPointSizeForNode(node);
+            if (!bestText || pt > bestFontSize) {
+                bestText = text;
+                bestFontSize = pt;
+            }
+        }
+        id titleLabel = BSCSGetObject(node, @"titleLabel");
+        if (titleLabel && titleLabel != node) {
+            [queue addObject:titleLabel];
+        }
+        id subviews = BSCSGetObject(node, @"subviews");
+        if ([subviews isKindOfClass:NSArray.class]) {
+            for (id child in (NSArray *)subviews) {
+                if (child) [queue addObject:child];
+            }
+        }
+    }
+    return bestText;
 }
 
 @implementation BSSChatSyncStatus
@@ -180,6 +269,33 @@ static BSSChatSyncState BSCSStateFromViewTree(id rootView) {
     return BSSChatSyncStateIdle;
 }
 
++ (nullable NSString *)primaryTitleFromController:(nullable id)controller {
+    if (!controller) return nil;
+    id navItem = BSCSGetObject(controller, @"navigationItem");
+    id navTitleView = BSCSGetObject(navItem, @"titleView");
+    if (navTitleView) {
+        NSString *found = BSCSPrimaryTitleFromViewTree(navTitleView);
+        if (found.length > 0) return found;
+    }
+    for (NSString *getter in @[@"getTitleView", @"m_titleView"]) {
+        id altTitleView = BSCSGetObject(controller, getter);
+        if (altTitleView && altTitleView != navTitleView) {
+            NSString *found = BSCSPrimaryTitleFromViewTree(altTitleView);
+            if (found.length > 0) return found;
+        }
+    }
+    for (id candidate in @[BSCSGetObject(navItem, @"title") ?: NSNull.null,
+                           BSCSGetObject(controller, @"title") ?: NSNull.null]) {
+        if ([candidate isKindOfClass:NSString.class]) {
+            NSString *trimmed = [(NSString *)candidate stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (trimmed.length > 0 && [self stateFromTitleText:trimmed] == BSSChatSyncStateIdle) {
+                return trimmed;
+            }
+        }
+    }
+    return nil;
+}
+
 + (nullable id)findMainControllerFromChatController:(nullable id)chatController {
     if (!chatController) return nil;
     id nav = BSCSGetObject(chatController, @"navigationController");
@@ -220,11 +336,115 @@ static UIColor *BSCSLabelColor(void) {
     return [color isKindOfClass:UIColor.class] ? color : UIColor.labelColor;
 }
 
+static UIColor *BSCSSecondaryLabelColor(void) {
+    id color = BSCSGetObject(NSClassFromString(@"WCColor"), @"secondaryLabelColor");
+    return [color isKindOfClass:UIColor.class] ? color : UIColor.secondaryLabelColor;
+}
+
+// Sleek circular arc spinner matching modern WeChat's minimal ring loader.
+@interface BSSWeChatSpinnerView : UIView
+@property(nonatomic, strong) CAShapeLayer *trackLayer;
+@property(nonatomic, strong) CAShapeLayer *arcLayer;
+@property(nonatomic, strong) UIColor *ringColor;
+@property(nonatomic) BOOL animating;
+- (void)startAnimating;
+- (void)stopAnimating;
+@end
+
+@implementation BSSWeChatSpinnerView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.userInteractionEnabled = NO;
+
+        CAShapeLayer *track = [CAShapeLayer layer];
+        track.fillColor = UIColor.clearColor.CGColor;
+        track.lineWidth = 1.4;
+        [self.layer addSublayer:track];
+        _trackLayer = track;
+
+        CAShapeLayer *arc = [CAShapeLayer layer];
+        arc.fillColor = UIColor.clearColor.CGColor;
+        arc.lineWidth = 1.4;
+        arc.lineCap = kCALineCapRound;
+        arc.strokeStart = 0.0;
+        arc.strokeEnd = 0.72;
+        [self.layer addSublayer:arc];
+        _arcLayer = arc;
+
+        _ringColor = BSCSSecondaryLabelColor();
+        [self updateColors];
+    }
+    return self;
+}
+
+- (void)setRingColor:(UIColor *)ringColor {
+    _ringColor = ringColor ?: BSCSSecondaryLabelColor();
+    [self updateColors];
+}
+
+- (void)updateColors {
+    UIColor *resolved = [self.ringColor resolvedColorWithTraitCollection:self.traitCollection];
+    self.trackLayer.strokeColor = [resolved colorWithAlphaComponent:0.22].CGColor;
+    self.arcLayer.strokeColor = resolved.CGColor;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.bounds;
+    CGFloat radius = MAX(2.0, (MIN(bounds.size.width, bounds.size.height) - 1.6) / 2.0);
+    CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:center
+                                                        radius:radius
+                                                    startAngle:(CGFloat)(-M_PI_2)
+                                                      endAngle:(CGFloat)(M_PI_2 * 3.0)
+                                                     clockwise:YES];
+    self.trackLayer.frame = bounds;
+    self.trackLayer.path = path.CGPath;
+    self.arcLayer.frame = bounds;
+    self.arcLayer.path = path.CGPath;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        [self updateColors];
+    }
+}
+
+- (void)startAnimating {
+    self.animating = YES;
+    self.hidden = NO;
+    if (![self.arcLayer animationForKey:@"bss.spin"]) {
+        CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        spin.fromValue = @(0.0);
+        spin.toValue = @(M_PI * 2.0);
+        spin.duration = 0.85;
+        spin.repeatCount = HUGE_VALF;
+        spin.removedOnCompletion = NO;
+        [self.arcLayer addAnimation:spin forKey:@"bss.spin"];
+    }
+}
+
+- (void)stopAnimating {
+    self.animating = NO;
+    [self.arcLayer removeAnimationForKey:@"bss.spin"];
+    self.hidden = YES;
+}
+
+@end
+
+// Telegram-style two-row title view: centered peer name on top, centered
+// WeChat-style circular spinner + status text directly below.
 @interface BSSSyncTitleView : UIView
-@property(nonatomic, strong) UIActivityIndicatorView *spinner;
-@property(nonatomic, strong) UILabel *label;
+@property(nonatomic, strong) UILabel *nameLabel;
+@property(nonatomic, strong) BSSWeChatSpinnerView *spinner;
+@property(nonatomic, strong) UILabel *statusLabel;
+@property(nonatomic, copy, nullable) NSString *peerName;
 @property(nonatomic) BSSChatSyncState currentState;
-- (void)applyState:(BSSChatSyncState)state;
+@property(nonatomic) CGFloat maxWidth;
+- (void)applyState:(BSSChatSyncState)state peerName:(nullable NSString *)peerName maxWidth:(CGFloat)maxWidth;
 @end
 
 @implementation BSSSyncTitleView
@@ -232,29 +452,41 @@ static UIColor *BSCSLabelColor(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = UIColor.clearColor;
-        self.userInteractionEnabled = NO;
+        self.userInteractionEnabled = YES;
 
-        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-        spinner.hidesWhenStopped = YES;
+        UILabel *nameLabel = [UILabel new];
+        nameLabel.font = [UIFont systemFontOfSize:16.5 weight:UIFontWeightSemibold];
+        nameLabel.textAlignment = NSTextAlignmentCenter;
+        nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        nameLabel.numberOfLines = 1;
+        [self addSubview:nameLabel];
+        _nameLabel = nameLabel;
+
+        BSSWeChatSpinnerView *spinner = [[BSSWeChatSpinnerView alloc] initWithFrame:CGRectMake(0, 0, 11.5, 11.5)];
         [self addSubview:spinner];
         _spinner = spinner;
 
-        UILabel *label = [UILabel new];
-        label.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
-        label.textAlignment = NSTextAlignmentCenter;
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        [self addSubview:label];
-        _label = label;
+        UILabel *statusLabel = [UILabel new];
+        statusLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+        statusLabel.textAlignment = NSTextAlignmentCenter;
+        statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        statusLabel.numberOfLines = 1;
+        [self addSubview:statusLabel];
+        _statusLabel = statusLabel;
 
+        _maxWidth = 200.0;
         [self applyThemeColors];
     }
     return self;
 }
 
 - (void)applyThemeColors {
-    UIColor *fg = BSCSLabelColor();
-    self.label.textColor = fg;
-    self.spinner.color = fg;
+    UIColor *primary = BSCSLabelColor();
+    UIColor *secondary = BSCSSecondaryLabelColor();
+    self.nameLabel.textColor = primary;
+    BOOL hasName = self.peerName.length > 0;
+    self.statusLabel.textColor = hasName ? secondary : primary;
+    self.spinner.ringColor = hasName ? secondary : primary;
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -264,40 +496,105 @@ static UIColor *BSCSLabelColor(void) {
     }
 }
 
-- (void)applyState:(BSSChatSyncState)state {
+- (void)applyState:(BSSChatSyncState)state peerName:(nullable NSString *)peerName maxWidth:(CGFloat)maxWidth {
     self.currentState = state;
+    self.peerName = peerName.length > 0 ? peerName : nil;
+    if (maxWidth > 80.0) self.maxWidth = maxWidth;
+
+    BOOL hasName = self.peerName.length > 0;
+    self.nameLabel.hidden = !hasName;
+    self.nameLabel.text = self.peerName ?: @"";
+    self.statusLabel.font = hasName
+        ? [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular]
+        : [UIFont systemFontOfSize:16.5 weight:UIFontWeightSemibold];
+    self.statusLabel.text = [BSSChatSyncStatus displayTextForState:state] ?: @"";
     [self applyThemeColors];
-    NSString *text = [BSSChatSyncStatus displayTextForState:state] ?: @"";
+
     BOOL showSpinner = [BSSChatSyncStatus showsSpinnerForState:state];
-    self.label.text = text;
     if (showSpinner) {
-        self.spinner.hidden = NO;
-        if (!self.spinner.isAnimating) [self.spinner startAnimating];
+        [self.spinner startAnimating];
     } else {
-        if (self.spinner.isAnimating) [self.spinner stopAnimating];
-        self.spinner.hidden = YES;
+        [self.spinner stopAnimating];
     }
     [self updateLayoutAndBounds];
 }
 
 - (void)updateLayoutAndBounds {
-    [self.label sizeToFit];
-    CGSize labelSize = self.label.bounds.size;
+    BOOL hasName = !self.nameLabel.hidden && self.nameLabel.text.length > 0;
     BOOL showSpinner = !self.spinner.hidden;
-    CGSize spinnerSize = showSpinner ? [self.spinner sizeThatFits:CGSizeZero] : CGSizeZero;
-    CGFloat spacing = showSpinner ? 6.0 : 0.0;
-    CGFloat totalWidth = ceil(spinnerSize.width + spacing + labelSize.width);
-    CGFloat totalHeight = MAX(28.0, ceil(MAX(spinnerSize.height, labelSize.height)));
+    CGFloat spinnerDim = hasName ? 11.5 : 15.0;
+    CGFloat spacing = showSpinner ? (hasName ? 4.5 : 6.0) : 0.0;
 
-    CGRect bounds = CGRectMake(0, 0, MAX(totalWidth, 44.0), totalHeight);
-    self.bounds = bounds;
+    [self.statusLabel sizeToFit];
+    CGSize rawStatusSize = self.statusLabel.bounds.size;
+    CGFloat maxStatusLabelW = MAX(40.0, self.maxWidth - (showSpinner ? (spinnerDim + spacing) : 0.0));
+    CGFloat statusLabelW = MIN(ceil(rawStatusSize.width), maxStatusLabelW);
+    CGFloat statusLabelH = ceil(rawStatusSize.height);
+    CGFloat statusRowW = (showSpinner ? (spinnerDim + spacing) : 0.0) + statusLabelW;
+    CGFloat statusRowH = MAX(showSpinner ? spinnerDim : 0.0, statusLabelH);
 
-    CGFloat startX = floor((bounds.size.width - totalWidth) / 2.0);
+    CGFloat nameW = 0.0;
+    CGFloat nameH = 0.0;
+    if (hasName) {
+        [self.nameLabel sizeToFit];
+        nameW = MIN(ceil(self.nameLabel.bounds.size.width), self.maxWidth);
+        nameH = ceil(self.nameLabel.bounds.size.height);
+    }
+
+    CGFloat totalW = MAX(80.0, MIN(self.maxWidth, MAX(nameW, statusRowW)));
+    CGFloat rowGap = hasName ? 1.5 : 0.0;
+    CGFloat contentH = (hasName ? (nameH + rowGap) : 0.0) + statusRowH;
+    CGFloat totalH = hasName ? MAX(36.0, contentH) : MAX(28.0, contentH);
+
+    self.bounds = CGRectMake(0, 0, totalW, totalH);
+
+    CGFloat startY = floor((totalH - contentH) / 2.0);
+    if (hasName) {
+        self.nameLabel.frame = CGRectMake(0, startY, totalW, nameH);
+        startY += nameH + rowGap;
+    }
+
+    CGFloat statusStartX = floor((totalW - statusRowW) / 2.0);
     if (showSpinner) {
-        self.spinner.frame = CGRectMake(startX, floor((totalHeight - spinnerSize.height) / 2.0), spinnerSize.width, spinnerSize.height);
-        self.label.frame = CGRectMake(startX + spinnerSize.width + spacing, floor((totalHeight - labelSize.height) / 2.0), labelSize.width, labelSize.height);
+        self.spinner.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        self.statusLabel.frame = CGRectMake(statusStartX + spinnerDim + spacing, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
     } else {
-        self.label.frame = CGRectMake(startX, floor((totalHeight - labelSize.height) / 2.0), labelSize.width, labelSize.height);
+        self.statusLabel.frame = CGRectMake(statusStartX, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat totalW = self.bounds.size.width;
+    CGFloat totalH = self.bounds.size.height;
+    if (totalW <= 0.0 || totalH <= 0.0) return;
+
+    BOOL hasName = !self.nameLabel.hidden && self.nameLabel.text.length > 0;
+    BOOL showSpinner = !self.spinner.hidden;
+    CGFloat spinnerDim = hasName ? 11.5 : 15.0;
+    CGFloat spacing = showSpinner ? (hasName ? 4.5 : 6.0) : 0.0;
+
+    CGSize rawStatusSize = [self.statusLabel sizeThatFits:CGSizeMake(totalW, 44.0)];
+    CGFloat statusLabelW = MIN(ceil(rawStatusSize.width), MAX(40.0, totalW - (showSpinner ? (spinnerDim + spacing) : 0.0)));
+    CGFloat statusLabelH = ceil(rawStatusSize.height);
+    CGFloat statusRowW = (showSpinner ? (spinnerDim + spacing) : 0.0) + statusLabelW;
+    CGFloat statusRowH = MAX(showSpinner ? spinnerDim : 0.0, statusLabelH);
+
+    CGFloat nameH = hasName ? ceil([self.nameLabel sizeThatFits:CGSizeMake(totalW, 44.0)].height) : 0.0;
+    CGFloat rowGap = hasName ? 1.5 : 0.0;
+    CGFloat contentH = (hasName ? (nameH + rowGap) : 0.0) + statusRowH;
+    CGFloat startY = floor((totalH - contentH) / 2.0);
+
+    if (hasName) {
+        self.nameLabel.frame = CGRectMake(0, startY, totalW, nameH);
+        startY += nameH + rowGap;
+    }
+    CGFloat statusStartX = floor((totalW - statusRowW) / 2.0);
+    if (showSpinner) {
+        self.spinner.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        self.statusLabel.frame = CGRectMake(statusStartX + spinnerDim + spacing, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
+    } else {
+        self.statusLabel.frame = CGRectMake(statusStartX, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
     }
 }
 
@@ -316,6 +613,7 @@ static UIColor *BSCSLabelColor(void) {
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, strong, nullable) UIView *savedTitleView;
 @property(nonatomic, copy, nullable) NSString *savedTitle;
+@property(nonatomic, copy, nullable) NSString *cachedPeerName;
 @property(nonatomic, strong) BSSSyncTitleView *syncTitleView;
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
@@ -354,9 +652,17 @@ static void BSCSBroadcastRefresh(void) {
 
 - (BSSSyncTitleView *)syncTitleView {
     if (!_syncTitleView) {
-        _syncTitleView = [[BSSSyncTitleView alloc] initWithFrame:CGRectMake(0, 0, 120, 28)];
+        _syncTitleView = [[BSSSyncTitleView alloc] initWithFrame:CGRectMake(0, 0, 160, 36)];
     }
     return _syncTitleView;
+}
+
+- (CGFloat)availableTitleWidth {
+    UIViewController *vc = self.controller;
+    CGFloat barWidth = vc.navigationController.navigationBar.bounds.size.width;
+    if (barWidth <= 0.0) barWidth = vc.view.window.bounds.size.width;
+    if (barWidth <= 0.0) return 190.0;
+    return MAX(120.0, MIN(220.0, barWidth - 160.0));
 }
 
 - (UIViewController *)resolveMainController {
@@ -369,8 +675,22 @@ static void BSCSBroadcastRefresh(void) {
     return BSCSWeakMainController;
 }
 
+- (void)capturePeerNameFromController:(UIViewController *)vc {
+    if (!vc) return;
+    if (vc.navigationItem.titleView == self.syncTitleView) {
+        if (self.savedTitleView) {
+            NSString *fromSaved = BSCSPrimaryTitleFromViewTree(self.savedTitleView);
+            if (fromSaved.length > 0) self.cachedPeerName = fromSaved;
+        }
+        return;
+    }
+    NSString *name = [BSSChatSyncStatus primaryTitleFromController:vc];
+    if (name.length > 0) self.cachedPeerName = name;
+}
+
 - (void)startMonitoring {
     self.visible = YES;
+    [self capturePeerNameFromController:self.controller];
     [self refreshNow];
     if (!self.pollTimer) {
         __weak typeof(self) weakSelf = self;
@@ -398,11 +718,17 @@ static void BSCSBroadcastRefresh(void) {
 
 - (void)hostUpdatedTitleView {
     UIViewController *vc = self.controller;
-    if (!vc || !self.active) return;
+    if (!vc) return;
+    if (!self.active) {
+        [self capturePeerNameFromController:vc];
+        return;
+    }
     UIView *current = vc.navigationItem.titleView;
     if (current && current != self.syncTitleView) {
-        // Capture WeChat's latest native title view so we restore it cleanly when syncing finishes.
         self.savedTitleView = current;
+        NSString *freshName = BSCSPrimaryTitleFromViewTree(current);
+        if (freshName.length > 0) self.cachedPeerName = freshName;
+        [self.syncTitleView applyState:self.lastState peerName:self.cachedPeerName maxWidth:[self availableTitleWidth]];
         vc.navigationItem.titleView = self.syncTitleView;
     }
 }
@@ -416,21 +742,24 @@ static void BSCSBroadcastRefresh(void) {
             self.savedTitleView = current;
             self.savedTitle = vc.navigationItem.title;
         }
+        [self capturePeerNameFromController:vc];
         self.active = YES;
     }
     if (self.lastState != state) {
         self.lastState = state;
-        [BSSSettings.shared record:[NSString stringWithFormat:@"sync status state=%ld source=%@", (long)state, source ?: @"unknown"]];
+        [BSSSettings.shared record:[NSString stringWithFormat:@"sync status state=%ld source=%@ hasName=%d", (long)state, source ?: @"unknown", self.cachedPeerName.length > 0]];
     }
-    [self.syncTitleView applyState:state];
+    [self.syncTitleView applyState:state peerName:self.cachedPeerName maxWidth:[self availableTitleWidth]];
     if (vc.navigationItem.titleView != self.syncTitleView) {
         vc.navigationItem.titleView = self.syncTitleView;
+        if (vc.isViewLoaded) [vc.view setNeedsLayout];
     }
 }
 
 - (void)restoreOriginalTitle {
     UIViewController *vc = self.controller;
     if (self.active) {
+        [self.syncTitleView.spinner stopAnimating];
         if (vc && vc.navigationItem.titleView == self.syncTitleView) {
             vc.navigationItem.titleView = self.savedTitleView;
             if (!self.savedTitleView && self.savedTitle) {

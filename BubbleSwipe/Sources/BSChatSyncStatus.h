@@ -14,6 +14,7 @@ typedef NS_ENUM(NSInteger, BSSChatSyncState) {
 + (nullable NSString *)displayTextForState:(BSSChatSyncState)state;
 + (BOOL)showsSpinnerForState:(BSSChatSyncState)state;
 + (BSSChatSyncState)stateFromMainController:(nullable id)controller sourceUsed:(NSString * _Nullable * _Nullable)sourceUsed;
++ (nullable NSString *)primaryTitleFromController:(nullable id)controller;
 + (nullable id)findMainControllerFromChatController:(nullable id)chatController;
 @end
 
