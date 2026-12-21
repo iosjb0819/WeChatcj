@@ -208,8 +208,8 @@ static NSString *BSCSPrimaryTitleFromViewTree(id rootView) {
 
 + (nullable NSString *)displayTextForState:(BSSChatSyncState)state {
     switch (state) {
-        case BSSChatSyncStateReceiving: return @"收取中...";
-        case BSSChatSyncStateConnecting: return @"连接中...";
+        case BSSChatSyncStateReceiving: return @"收取中";
+        case BSSChatSyncStateConnecting: return @"连接中";
         case BSSChatSyncStateDisconnected: return @"未连接";
         case BSSChatSyncStateIdle:
         default:
@@ -435,16 +435,76 @@ static UIColor *BSCSSecondaryLabelColor(void) {
 
 @end
 
+static BOOL BSCSLoggedNativeSpinner = NO;
+
+static UIView *BSCSFindNativeSpinnerInView(UIView *rootView) {
+    if (![rootView isKindOfClass:UIView.class]) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
+    NSUInteger visited = 0;
+    UIView *imageCandidate = nil;
+    UIView *customCandidate = nil;
+
+    while (queue.count > 0 && visited < 28) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (v.hidden || v.alpha <= 0.01) continue;
+        if ([v isKindOfClass:UIActivityIndicatorView.class]) {
+            return v;
+        }
+        if ([v isKindOfClass:UIImageView.class]) {
+            UIImageView *iv = (UIImageView *)v;
+            CGSize sz = iv.bounds.size;
+            BOOL smallSquare = sz.width >= 6.0 && sz.width <= 32.0 && sz.height >= 6.0 && sz.height <= 32.0;
+            if ((iv.image || iv.animationImages.count > 0) && smallSquare && !imageCandidate) {
+                imageCandidate = iv;
+            }
+        } else if (![v isKindOfClass:UILabel.class]) {
+            NSString *clsName = NSStringFromClass(v.class) ?: @"";
+            if (BSCSContainsAny(clsName, @[@"loading", @"spinner", @"activityindicator", @"refresh"]) &&
+                ([v respondsToSelector:@selector(startAnimating)] || [v respondsToSelector:NSSelectorFromString(@"startLoading")])) {
+                if (!customCandidate) customCandidate = v;
+            }
+        }
+        for (UIView *child in v.subviews) {
+            [queue addObject:child];
+        }
+    }
+    return imageCandidate ?: customCandidate;
+}
+
+static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC) {
+    if (!mainVC) return nil;
+    UIView *tv = mainVC.navigationItem.titleView;
+    UIView *found = BSCSFindNativeSpinnerInView(tv);
+    if (found) return found;
+    for (NSString *getter in @[@"getTitleView", @"m_titleView"]) {
+        id alt = BSCSGetObject(mainVC, getter);
+        if ([alt isKindOfClass:UIView.class] && alt != tv) {
+            found = BSCSFindNativeSpinnerInView((UIView *)alt);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
 // Telegram-style two-row title view: centered peer name on top, centered
-// WeChat-style circular spinner + status text directly below.
+// WeChat 8.0.81 native spinner (cloned from main screen when available) + status text below.
 @interface BSSSyncTitleView : UIView
 @property(nonatomic, strong) UILabel *nameLabel;
-@property(nonatomic, strong) BSSWeChatSpinnerView *spinner;
+@property(nonatomic, strong) UIView *spinnerHost;
+@property(nonatomic, strong) BSSWeChatSpinnerView *fallbackSpinner;
+@property(nonatomic, strong, nullable) UIImageView *clonedImageSpinner;
+@property(nonatomic, strong, nullable) UIActivityIndicatorView *nativeActivitySpinner;
+@property(nonatomic, copy, nullable) NSString *clonedSpinnerKind;
 @property(nonatomic, strong) UILabel *statusLabel;
 @property(nonatomic, copy, nullable) NSString *peerName;
 @property(nonatomic) BSSChatSyncState currentState;
 @property(nonatomic) CGFloat maxWidth;
+@property(nonatomic) BOOL spinnerVisible;
+- (void)syncNativeSpinnerFromMainController:(nullable UIViewController *)mainVC;
 - (void)applyState:(BSSChatSyncState)state peerName:(nullable NSString *)peerName maxWidth:(CGFloat)maxWidth;
+- (void)stopSpinner;
 @end
 
 @implementation BSSSyncTitleView
@@ -462,9 +522,16 @@ static UIColor *BSCSSecondaryLabelColor(void) {
         [self addSubview:nameLabel];
         _nameLabel = nameLabel;
 
-        BSSWeChatSpinnerView *spinner = [[BSSWeChatSpinnerView alloc] initWithFrame:CGRectMake(0, 0, 11.5, 11.5)];
-        [self addSubview:spinner];
-        _spinner = spinner;
+        UIView *spinnerHost = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12.0, 12.0)];
+        spinnerHost.backgroundColor = UIColor.clearColor;
+        spinnerHost.userInteractionEnabled = NO;
+        [self addSubview:spinnerHost];
+        _spinnerHost = spinnerHost;
+
+        BSSWeChatSpinnerView *fallback = [[BSSWeChatSpinnerView alloc] initWithFrame:spinnerHost.bounds];
+        fallback.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [spinnerHost addSubview:fallback];
+        _fallbackSpinner = fallback;
 
         UILabel *statusLabel = [UILabel new];
         statusLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
@@ -480,13 +547,73 @@ static UIColor *BSCSSecondaryLabelColor(void) {
     return self;
 }
 
+- (void)syncNativeSpinnerFromMainController:(nullable UIViewController *)mainVC {
+    UIView *source = BSCSFindNativeSpinnerFromMainController(mainVC);
+    if (!source) return;
+
+    if (!BSCSLoggedNativeSpinner) {
+        BSCSLoggedNativeSpinner = YES;
+        [BSSSettings.shared record:[NSString stringWithFormat:@"sync native spinner class=%@ size=%.0fx%.0f", NSStringFromClass(source.class) ?: @"?", source.bounds.size.width, source.bounds.size.height]];
+    }
+
+    if ([source isKindOfClass:UIImageView.class]) {
+        UIImageView *srcIV = (UIImageView *)source;
+        if (!self.clonedImageSpinner) {
+            UIImageView *iv = [[UIImageView alloc] initWithFrame:self.spinnerHost.bounds];
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [self.spinnerHost addSubview:iv];
+            self.clonedImageSpinner = iv;
+        }
+        if (srcIV.animationImages.count > 0) {
+            self.clonedImageSpinner.animationImages = srcIV.animationImages;
+            self.clonedImageSpinner.animationDuration = srcIV.animationDuration > 0 ? srcIV.animationDuration : 0.85;
+            self.clonedImageSpinner.image = srcIV.image ?: srcIV.animationImages.firstObject;
+        } else if (srcIV.image) {
+            self.clonedImageSpinner.animationImages = nil;
+            self.clonedImageSpinner.image = srcIV.image;
+        }
+        self.clonedSpinnerKind = @"image";
+        self.fallbackSpinner.hidden = YES;
+        [self.fallbackSpinner stopAnimating];
+        if (self.nativeActivitySpinner) {
+            [self.nativeActivitySpinner stopAnimating];
+            self.nativeActivitySpinner.hidden = YES;
+        }
+        self.clonedImageSpinner.hidden = NO;
+    } else if ([source isKindOfClass:UIActivityIndicatorView.class]) {
+        if (!self.nativeActivitySpinner) {
+            UIActivityIndicatorView *ai = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            ai.hidesWhenStopped = YES;
+            [self.spinnerHost addSubview:ai];
+            self.nativeActivitySpinner = ai;
+        }
+        self.clonedSpinnerKind = @"activity";
+        self.fallbackSpinner.hidden = YES;
+        [self.fallbackSpinner stopAnimating];
+        if (self.clonedImageSpinner) {
+            [self.clonedImageSpinner stopAnimating];
+            [self.clonedImageSpinner.layer removeAnimationForKey:@"bss.spin"];
+            self.clonedImageSpinner.hidden = YES;
+        }
+        self.nativeActivitySpinner.hidden = NO;
+    }
+}
+
 - (void)applyThemeColors {
     UIColor *primary = BSCSLabelColor();
     UIColor *secondary = BSCSSecondaryLabelColor();
     self.nameLabel.textColor = primary;
     BOOL hasName = self.peerName.length > 0;
-    self.statusLabel.textColor = hasName ? secondary : primary;
-    self.spinner.ringColor = hasName ? secondary : primary;
+    UIColor *statusColor = hasName ? secondary : primary;
+    self.statusLabel.textColor = statusColor;
+    self.fallbackSpinner.ringColor = statusColor;
+    if (self.nativeActivitySpinner) {
+        self.nativeActivitySpinner.color = statusColor;
+    }
+    if (self.clonedImageSpinner) {
+        self.clonedImageSpinner.tintColor = statusColor;
+    }
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -494,6 +621,53 @@ static UIColor *BSCSSecondaryLabelColor(void) {
     if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
         [self applyThemeColors];
     }
+}
+
+- (void)startSpinner {
+    self.spinnerVisible = YES;
+    self.spinnerHost.hidden = NO;
+    if ([self.clonedSpinnerKind isEqualToString:@"image"] && self.clonedImageSpinner) {
+        self.clonedImageSpinner.hidden = NO;
+        if (self.clonedImageSpinner.animationImages.count > 0) {
+            if (!self.clonedImageSpinner.isAnimating) [self.clonedImageSpinner startAnimating];
+        } else if (![self.clonedImageSpinner.layer animationForKey:@"bss.spin"]) {
+            CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+            spin.fromValue = @(0.0);
+            spin.toValue = @(M_PI * 2.0);
+            spin.duration = 0.85;
+            spin.repeatCount = HUGE_VALF;
+            spin.removedOnCompletion = NO;
+            [self.clonedImageSpinner.layer addAnimation:spin forKey:@"bss.spin"];
+        }
+    } else if ([self.clonedSpinnerKind isEqualToString:@"activity"] && self.nativeActivitySpinner) {
+        self.nativeActivitySpinner.hidden = NO;
+        if (!self.nativeActivitySpinner.isAnimating) [self.nativeActivitySpinner startAnimating];
+    } else {
+        [self.fallbackSpinner startAnimating];
+    }
+}
+
+- (void)stopSpinner {
+    self.spinnerVisible = NO;
+    self.spinnerHost.hidden = YES;
+    [self.fallbackSpinner stopAnimating];
+    if (self.clonedImageSpinner) {
+        [self.clonedImageSpinner stopAnimating];
+        [self.clonedImageSpinner.layer removeAnimationForKey:@"bss.spin"];
+    }
+    if (self.nativeActivitySpinner) {
+        [self.nativeActivitySpinner stopAnimating];
+    }
+}
+
+- (void)layoutNativeActivitySpinnerInDim:(CGFloat)dim {
+    if (!self.nativeActivitySpinner) return;
+    self.nativeActivitySpinner.transform = CGAffineTransformIdentity;
+    [self.nativeActivitySpinner sizeToFit];
+    CGFloat natural = MAX(16.0, MAX(self.nativeActivitySpinner.bounds.size.width, self.nativeActivitySpinner.bounds.size.height));
+    CGFloat scale = dim / natural;
+    self.nativeActivitySpinner.center = CGPointMake(dim / 2.0, dim / 2.0);
+    self.nativeActivitySpinner.transform = CGAffineTransformMakeScale(scale, scale);
 }
 
 - (void)applyState:(BSSChatSyncState)state peerName:(nullable NSString *)peerName maxWidth:(CGFloat)maxWidth {
@@ -512,17 +686,17 @@ static UIColor *BSCSSecondaryLabelColor(void) {
 
     BOOL showSpinner = [BSSChatSyncStatus showsSpinnerForState:state];
     if (showSpinner) {
-        [self.spinner startAnimating];
+        [self startSpinner];
     } else {
-        [self.spinner stopAnimating];
+        [self stopSpinner];
     }
     [self updateLayoutAndBounds];
 }
 
 - (void)updateLayoutAndBounds {
     BOOL hasName = !self.nameLabel.hidden && self.nameLabel.text.length > 0;
-    BOOL showSpinner = !self.spinner.hidden;
-    CGFloat spinnerDim = hasName ? 11.5 : 15.0;
+    BOOL showSpinner = self.spinnerVisible;
+    CGFloat spinnerDim = hasName ? 12.0 : 15.0;
     CGFloat spacing = showSpinner ? (hasName ? 4.5 : 6.0) : 0.0;
 
     [self.statusLabel sizeToFit];
@@ -556,7 +730,8 @@ static UIColor *BSCSSecondaryLabelColor(void) {
 
     CGFloat statusStartX = floor((totalW - statusRowW) / 2.0);
     if (showSpinner) {
-        self.spinner.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        self.spinnerHost.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        [self layoutNativeActivitySpinnerInDim:spinnerDim];
         self.statusLabel.frame = CGRectMake(statusStartX + spinnerDim + spacing, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
     } else {
         self.statusLabel.frame = CGRectMake(statusStartX, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
@@ -570,8 +745,8 @@ static UIColor *BSCSSecondaryLabelColor(void) {
     if (totalW <= 0.0 || totalH <= 0.0) return;
 
     BOOL hasName = !self.nameLabel.hidden && self.nameLabel.text.length > 0;
-    BOOL showSpinner = !self.spinner.hidden;
-    CGFloat spinnerDim = hasName ? 11.5 : 15.0;
+    BOOL showSpinner = self.spinnerVisible;
+    CGFloat spinnerDim = hasName ? 12.0 : 15.0;
     CGFloat spacing = showSpinner ? (hasName ? 4.5 : 6.0) : 0.0;
 
     CGSize rawStatusSize = [self.statusLabel sizeThatFits:CGSizeMake(totalW, 44.0)];
@@ -591,7 +766,8 @@ static UIColor *BSCSSecondaryLabelColor(void) {
     }
     CGFloat statusStartX = floor((totalW - statusRowW) / 2.0);
     if (showSpinner) {
-        self.spinner.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        self.spinnerHost.frame = CGRectMake(statusStartX, startY + floor((statusRowH - spinnerDim) / 2.0), spinnerDim, spinnerDim);
+        [self layoutNativeActivitySpinnerInDim:spinnerDim];
         self.statusLabel.frame = CGRectMake(statusStartX + spinnerDim + spacing, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
     } else {
         self.statusLabel.frame = CGRectMake(statusStartX, startY + floor((statusRowH - statusLabelH) / 2.0), statusLabelW, statusLabelH);
@@ -733,7 +909,7 @@ static void BSCSBroadcastRefresh(void) {
     }
 }
 
-- (void)applySyncState:(BSSChatSyncState)state source:(NSString *)source {
+- (void)applySyncState:(BSSChatSyncState)state source:(NSString *)source mainController:(UIViewController *)mainVC {
     UIViewController *vc = self.controller;
     if (!vc) return;
     if (!self.active) {
@@ -749,6 +925,7 @@ static void BSCSBroadcastRefresh(void) {
         self.lastState = state;
         [BSSSettings.shared record:[NSString stringWithFormat:@"sync status state=%ld source=%@ hasName=%d", (long)state, source ?: @"unknown", self.cachedPeerName.length > 0]];
     }
+    [self.syncTitleView syncNativeSpinnerFromMainController:mainVC];
     [self.syncTitleView applyState:state peerName:self.cachedPeerName maxWidth:[self availableTitleWidth]];
     if (vc.navigationItem.titleView != self.syncTitleView) {
         vc.navigationItem.titleView = self.syncTitleView;
@@ -759,7 +936,7 @@ static void BSCSBroadcastRefresh(void) {
 - (void)restoreOriginalTitle {
     UIViewController *vc = self.controller;
     if (self.active) {
-        [self.syncTitleView.spinner stopAnimating];
+        [self.syncTitleView stopSpinner];
         if (vc && vc.navigationItem.titleView == self.syncTitleView) {
             vc.navigationItem.titleView = self.savedTitleView;
             if (!self.savedTitleView && self.savedTitle) {
@@ -790,7 +967,7 @@ static void BSCSBroadcastRefresh(void) {
     NSString *source = nil;
     BSSChatSyncState state = [BSSChatSyncStatus stateFromMainController:mainVC sourceUsed:&source];
     if (state != BSSChatSyncStateIdle) {
-        [self applySyncState:state source:source];
+        [self applySyncState:state source:source mainController:mainVC];
     } else if (self.active) {
         [self restoreOriginalTitle];
     }

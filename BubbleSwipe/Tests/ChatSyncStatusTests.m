@@ -89,9 +89,9 @@ int main(void) {
         CHECK([BSSChatSyncStatus stateFromTitleText:@"未連線"] == BSSChatSyncStateDisconnected);
         CHECK([BSSChatSyncStatus stateFromTitleText:@"Disconnected"] == BSSChatSyncStateDisconnected);
 
-        // 2. Display text & spinner visibility
-        CHECK([[BSSChatSyncStatus displayTextForState:BSSChatSyncStateReceiving] isEqualToString:@"收取中..."]);
-        CHECK([[BSSChatSyncStatus displayTextForState:BSSChatSyncStateConnecting] isEqualToString:@"连接中..."]);
+        // 2. Display text & spinner visibility (WeChat 8.0.81 native wording without ellipsis)
+        CHECK([[BSSChatSyncStatus displayTextForState:BSSChatSyncStateReceiving] isEqualToString:@"收取中"]);
+        CHECK([[BSSChatSyncStatus displayTextForState:BSSChatSyncStateConnecting] isEqualToString:@"连接中"]);
         CHECK([[BSSChatSyncStatus displayTextForState:BSSChatSyncStateDisconnected] isEqualToString:@"未连接"]);
         CHECK([BSSChatSyncStatus displayTextForState:BSSChatSyncStateIdle] == nil);
 
