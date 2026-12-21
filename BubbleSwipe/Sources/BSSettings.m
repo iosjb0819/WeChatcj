@@ -5,7 +5,7 @@
 #include <math.h>
 
 static NSDictionary *BSDefaults(void) {
-    return @{ @"left": @YES, @"right": @YES, @"jump": @YES, @"titleProfile": @YES,
+    return @{ @"left": @YES, @"right": @YES, @"jump": @YES, @"titleProfile": @YES, @"chatSyncStatus": @YES,
               @"ownLeft": @1, @"peerLeft": @1, @"ownRight": @2, @"peerRight": @3 };
 }
 static BOOL BSInteger(id value, long long low, long long high) {
@@ -27,7 +27,7 @@ static NSDictionary *BSNormalizeValues(id values) {
             if ([required containsObject:key]) return nil;
             v=defaults[key];
         }
-        BOOL toggle=[@[@"left",@"right",@"jump",@"titleProfile"] containsObject:key];
+        BOOL toggle=[@[@"left",@"right",@"jump",@"titleProfile",@"chatSyncStatus"] containsObject:key];
         if (!BSInteger(v,0,toggle?1:3)) return nil;
         if ([key hasPrefix:@"peer"] && [v integerValue]==2) return nil;
         merged[key]=v;
