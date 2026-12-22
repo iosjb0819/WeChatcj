@@ -415,28 +415,42 @@ static UIVisualEffect *BSCSCreateNativeLiquidGlassEffect(void) {
     return (UIVisualEffect *)effect;
 }
 
-static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree, UILabel *knownHiddenLabel) {
+static BOOL BSCSLooksLikeMemberCountText(NSString *txt) {
+    if (txt.length < 3 || txt.length > 14) return NO;
+    BOOL parens = ([txt hasPrefix:@"("] && [txt hasSuffix:@")"]) ||
+                  ([txt hasPrefix:@"（"] && [txt hasSuffix:@"）"]);
+    if (!parens) return NO;
+    return [txt rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location != NSNotFound;
+}
+
+static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree, NSMapTable<UIView *, NSNumber *> *knownHiddenViews) {
     if (![rootView isKindOfClass:UIView.class]) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
     NSUInteger visited = 0;
     UILabel *bestLabel = nil;
     CGFloat bestFontSize = -1.0;
+    UILabel *fallbackCountLabel = nil;
 
-    while (queue.count > 0 && visited < 28) {
+    while (queue.count > 0 && visited < 36) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         visited++;
         if (v == ignoreSubtree || v.hidden) continue;
-        if (v.alpha <= 0.01 && v != knownHiddenLabel) continue;
+        BOOL managedHidden = (knownHiddenViews && [knownHiddenViews objectForKey:v] != nil);
+        if (v.alpha <= 0.01 && !managedHidden) continue;
         if ([v isKindOfClass:UILabel.class]) {
             UILabel *label = (UILabel *)v;
             NSString *rawText = label.text.length > 0 ? label.text : label.attributedText.string;
             NSString *txt = [rawText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if (txt.length > 0 && [BSSChatSyncStatus stateFromTitleText:txt] == BSSChatSyncStateIdle) {
-                CGFloat pt = label.font ? label.font.pointSize : 0.0;
-                if (!bestLabel || pt > bestFontSize) {
-                    bestLabel = label;
-                    bestFontSize = pt;
+                if (BSCSLooksLikeMemberCountText(txt)) {
+                    if (!fallbackCountLabel) fallbackCountLabel = label;
+                } else {
+                    CGFloat pt = label.font ? label.font.pointSize : 0.0;
+                    if (!bestLabel || pt > bestFontSize) {
+                        bestLabel = label;
+                        bestFontSize = pt;
+                    }
                 }
             }
         }
@@ -444,7 +458,69 @@ static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreS
             [queue addObject:child];
         }
     }
-    return bestLabel;
+    return bestLabel ?: fallbackCountLabel;
+}
+
+static void BSCSCollectSameRowCompanions(UIView *titleView,
+                                         UIView *ignoreSubtree,
+                                         UILabel *nameLabel,
+                                         NSMapTable<UIView *, NSNumber *> *knownHiddenViews,
+                                         UILabel **outCountLabel,
+                                         UIImageView **outIconView,
+                                         NSMutableArray<UIView *> *outRowViews) {
+    if (outCountLabel) *outCountLabel = nil;
+    if (outIconView) *outIconView = nil;
+    if (!titleView || !nameLabel) return;
+
+    CGRect nameRect = [nameLabel convertRect:nameLabel.bounds toView:titleView];
+    CGFloat nameMidY = CGRectGetMidY(nameRect);
+    CGFloat rowTol = MAX(14.0, nameRect.size.height * 0.85);
+
+    UILabel *bestCountLabel = nil;
+    UIImageView *bestIconView = nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:titleView];
+    NSUInteger visited = 0;
+
+    while (queue.count > 0 && visited < 48) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (v == titleView) {
+            for (UIView *child in v.subviews) [queue addObject:child];
+            continue;
+        }
+        if (v == ignoreSubtree || v == nameLabel || v.hidden) continue;
+        BOOL managedHidden = (knownHiddenViews && [knownHiddenViews objectForKey:v] != nil);
+        if (v.alpha <= 0.01 && !managedHidden) continue;
+
+        CGRect r = [v convertRect:v.bounds toView:titleView];
+        BOOL sameRow = (r.size.height > 1.0 && fabs(CGRectGetMidY(r) - nameMidY) <= rowTol);
+
+        if (sameRow && [v isKindOfClass:UILabel.class]) {
+            UILabel *lbl = (UILabel *)v;
+            NSString *raw = lbl.text.length > 0 ? lbl.text : lbl.attributedText.string;
+            NSString *txt = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (txt.length > 0 && [BSSChatSyncStatus stateFromTitleText:txt] == BSSChatSyncStateIdle) {
+                [outRowViews addObject:lbl];
+                if (!bestCountLabel || BSCSLooksLikeMemberCountText(txt)) {
+                    bestCountLabel = lbl;
+                }
+            }
+        } else if (sameRow && [v isKindOfClass:UIImageView.class]) {
+            UIImageView *iv = (UIImageView *)v;
+            if (iv.image && r.size.width >= 8.0 && r.size.width <= 26.0 && r.size.height >= 8.0 && r.size.height <= 26.0) {
+                [outRowViews addObject:iv];
+                if (!bestIconView) bestIconView = iv;
+            }
+        }
+
+        for (UIView *child in v.subviews) {
+            [queue addObject:child];
+        }
+    }
+
+    if (outCountLabel) *outCountLabel = bestCountLabel;
+    if (outIconView) *outIconView = bestIconView;
 }
 
 typedef struct {
@@ -875,8 +951,9 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 @property(nonatomic, strong) BSSSyncSubtitleView *subtitleView;
 @property(nonatomic, strong, nullable) UIVisualEffectView *glassPillView;
 @property(nonatomic, strong, nullable) UILabel *pillNameLabel;
-@property(nonatomic, weak, nullable) UILabel *hiddenNativeNameLabel;
-@property(nonatomic) CGFloat hiddenNativeNameOrigAlpha;
+@property(nonatomic, strong, nullable) UILabel *pillCountLabel;
+@property(nonatomic, strong, nullable) UIImageView *pillIconView;
+@property(nonatomic, strong, nullable) NSMapTable<UIView *, NSNumber *> *hiddenNativeRowViews;
 @property(nonatomic, strong, nullable) NSMapTable<UIView *, NSNumber *> *fadedSecondaryViews;
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
@@ -943,6 +1020,22 @@ static void BSCSBroadcastRefresh(void) {
     [pill.contentView addSubview:nameLabel];
     self.pillNameLabel = nameLabel;
 
+    UILabel *countLabel = [UILabel new];
+    countLabel.textAlignment = NSTextAlignmentLeft;
+    countLabel.lineBreakMode = NSLineBreakByClipping;
+    countLabel.numberOfLines = 1;
+    countLabel.userInteractionEnabled = NO;
+    countLabel.hidden = YES;
+    [pill.contentView addSubview:countLabel];
+    self.pillCountLabel = countLabel;
+
+    UIImageView *iconView = [UIImageView new];
+    iconView.contentMode = UIViewContentModeScaleAspectFit;
+    iconView.userInteractionEnabled = NO;
+    iconView.hidden = YES;
+    [pill.contentView addSubview:iconView];
+    self.pillIconView = iconView;
+
     if (!BSCSLoggedGlassStatus) {
         BSCSLoggedGlassStatus = YES;
         [BSSSettings.shared record:@"title glass native UIGlassEffect active=1"];
@@ -950,34 +1043,49 @@ static void BSCSBroadcastRefresh(void) {
     return pill;
 }
 
-- (void)restoreHiddenNativeNameLabel {
-    if (self.hiddenNativeNameLabel) {
-        CGFloat restoreAlpha = self.hiddenNativeNameOrigAlpha > 0.01 ? self.hiddenNativeNameOrigAlpha : 1.0;
-        self.hiddenNativeNameLabel.alpha = restoreAlpha;
-        self.hiddenNativeNameLabel = nil;
+- (void)restoreAllHiddenNativeRowViews {
+    if (!self.hiddenNativeRowViews) return;
+    for (UIView *v in self.hiddenNativeRowViews.keyEnumerator) {
+        NSNumber *origAlpha = [self.hiddenNativeRowViews objectForKey:v];
+        if (origAlpha) v.alpha = origAlpha.doubleValue > 0.01 ? origAlpha.doubleValue : 1.0;
     }
+    [self.hiddenNativeRowViews removeAllObjects];
 }
 
-- (void)hideNativeNameLabel:(UILabel *)label {
-    if (self.hiddenNativeNameLabel && self.hiddenNativeNameLabel != label) {
-        [self restoreHiddenNativeNameLabel];
+- (void)syncHiddenNativeRowViews:(NSArray<UIView *> *)viewsToHide {
+    if (!self.hiddenNativeRowViews) {
+        self.hiddenNativeRowViews = [NSMapTable weakToStrongObjectsMapTable];
     }
-    if (!label) return;
-    if (self.hiddenNativeNameLabel != label) {
-        self.hiddenNativeNameOrigAlpha = label.alpha > 0.01 ? label.alpha : 1.0;
-        self.hiddenNativeNameLabel = label;
+    NSHashTable<UIView *> *keep = [NSHashTable weakObjectsHashTable];
+    for (UIView *v in viewsToHide) {
+        [keep addObject:v];
     }
-    if (label.alpha > 0.01) {
-        label.alpha = 0.0;
+    NSMutableArray<UIView *> *toRestore = [NSMutableArray array];
+    for (UIView *existing in self.hiddenNativeRowViews.keyEnumerator) {
+        if (![keep containsObject:existing]) [toRestore addObject:existing];
+    }
+    for (UIView *v in toRestore) {
+        NSNumber *origAlpha = [self.hiddenNativeRowViews objectForKey:v];
+        if (origAlpha) v.alpha = origAlpha.doubleValue > 0.01 ? origAlpha.doubleValue : 1.0;
+        [self.hiddenNativeRowViews removeObjectForKey:v];
+    }
+    for (UIView *v in viewsToHide) {
+        if (![self.hiddenNativeRowViews objectForKey:v]) {
+            CGFloat orig = v.alpha > 0.01 ? v.alpha : 1.0;
+            [self.hiddenNativeRowViews setObject:@(orig) forKey:v];
+        }
+        if (v.alpha > 0.01) v.alpha = 0.0;
     }
 }
 
 - (void)removeGlassPillIfPresent {
-    [self restoreHiddenNativeNameLabel];
+    [self restoreAllHiddenNativeRowViews];
     if (self.glassPillView) {
         [self.glassPillView removeFromSuperview];
         self.glassPillView = nil;
         self.pillNameLabel = nil;
+        self.pillCountLabel = nil;
+        self.pillIconView = nil;
     }
 }
 
@@ -1031,11 +1139,11 @@ static void BSCSBroadcastRefresh(void) {
         [self removeGlassPillIfPresent];
     }
 
-    UILabel *nameLabel = BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView, self.hiddenNativeNameLabel);
+    UILabel *nameLabel = BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView, self.hiddenNativeRowViews);
 
     if (wantGlass && nameLabel && nameLabel.window == navBar.window) {
         UIVisualEffectView *pill = [self ensureGlassPillView];
-        if (pill && self.pillNameLabel) {
+        if (pill && self.pillNameLabel && self.pillCountLabel && self.pillIconView) {
             titleView.clipsToBounds = NO;
             if (pill.superview != titleView) {
                 [titleView insertSubview:pill atIndex:0];
@@ -1046,19 +1154,54 @@ static void BSCSBroadcastRefresh(void) {
             NSString *rawTitle = nameLabel.text.length > 0 ? nameLabel.text : nameLabel.attributedText.string;
             NSString *cleanTitle = [rawTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
             if (cleanTitle.length == 0) {
-                [self restoreHiddenNativeNameLabel];
+                [self restoreAllHiddenNativeRowViews];
                 pill.hidden = YES;
                 return;
             }
             pill.hidden = NO;
 
-            // Mirror WeChat's live title text into our centered, right-ellipsis label inside the glass pill.
-            [self hideNativeNameLabel:nameLabel];
-            self.pillNameLabel.text = cleanTitle;
-            self.pillNameLabel.textColor = nameLabel.textColor ?: UIColor.labelColor;
-            self.pillNameLabel.font = self.active
+            // Collect same-row native companions (e.g. group member count "(371)" and mute bell icon)
+            // so we render all of them cleanly inside the glass pill with zero overlap.
+            UILabel *nativeCountLabel = nil;
+            UIImageView *nativeIconView = nil;
+            NSMutableArray<UIView *> *rowViewsToHide = [NSMutableArray arrayWithObject:nameLabel];
+            BSCSCollectSameRowCompanions(titleView, pill, nameLabel, self.hiddenNativeRowViews, &nativeCountLabel, &nativeIconView, rowViewsToHide);
+            [self syncHiddenNativeRowViews:rowViewsToHide];
+
+            UIFont *titleFont = self.active
                 ? [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold]
                 : [UIFont systemFontOfSize:16.5 weight:UIFontWeightSemibold];
+            UIColor *titleColor = nameLabel.textColor ?: UIColor.labelColor;
+
+            self.pillNameLabel.text = cleanTitle;
+            self.pillNameLabel.textColor = titleColor;
+            self.pillNameLabel.font = titleFont;
+
+            NSString *countText = nil;
+            if (nativeCountLabel) {
+                NSString *rawCount = nativeCountLabel.text.length > 0 ? nativeCountLabel.text : nativeCountLabel.attributedText.string;
+                countText = [rawCount stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (countText.length == 0) countText = nil;
+            }
+            if (countText) {
+                self.pillCountLabel.hidden = NO;
+                self.pillCountLabel.text = countText;
+                self.pillCountLabel.textColor = nativeCountLabel.textColor ?: titleColor;
+                self.pillCountLabel.font = titleFont;
+            } else {
+                self.pillCountLabel.hidden = YES;
+                self.pillCountLabel.text = nil;
+            }
+
+            BOOL hasIcon = (nativeIconView && nativeIconView.image != nil);
+            if (hasIcon) {
+                self.pillIconView.hidden = NO;
+                self.pillIconView.image = nativeIconView.image;
+                self.pillIconView.tintColor = nativeIconView.tintColor ?: BSCSSecondaryLabelColor();
+            } else {
+                self.pillIconView.hidden = YES;
+                self.pillIconView.image = nil;
+            }
 
             // Measure live left/right native Liquid Glass side pills so height & horizontal centerline match 1:1.
             BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView);
@@ -1069,8 +1212,14 @@ static void BSCSBroadcastRefresh(void) {
             CGFloat pillHeight = metrics.pillHeight;
 
             CGFloat innerPadX = 16.0;
-            CGSize naturalNameSize = [self.pillNameLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)];
-            CGFloat contentWidth = ceil(naturalNameSize.width);
+            CGFloat naturalNameW = ceil([self.pillNameLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)].width);
+            CGFloat countW = countText ? ceil([self.pillCountLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)].width) : 0.0;
+            CGFloat countGap = countText ? 2.0 : 0.0;
+            CGFloat iconDim = hasIcon ? (self.active ? 13.0 : 14.5) : 0.0;
+            CGFloat iconGap = hasIcon ? 4.0 : 0.0;
+
+            CGFloat naturalRowW = naturalNameW + countGap + countW + iconGap + iconDim;
+            CGFloat contentWidth = naturalRowW;
             if (self.active) {
                 contentWidth = MAX(contentWidth, ceil(self.subtitleView.bounds.size.width));
             }
@@ -1092,9 +1241,15 @@ static void BSCSBroadcastRefresh(void) {
                                     pillHeight);
             pill.layer.cornerRadius = pillHeight / 2.0;
 
-            CGFloat labelW = MAX(20.0, desiredWidth - innerPadX * 2.0);
-            CGFloat nameH = ceil(self.pillNameLabel.font.lineHeight);
+            CGFloat availW = MAX(20.0, desiredWidth - innerPadX * 2.0);
+            CGFloat fixedSuffixW = countGap + countW + iconGap + iconDim;
+            CGFloat maxNameW = MAX(24.0, availW - fixedSuffixW);
+            CGFloat usedNameW = MIN(naturalNameW, maxNameW);
+            CGFloat actualRowW = usedNameW + fixedSuffixW;
+            CGFloat rowStartX = floor((desiredWidth - actualRowW) / 2.0);
+            CGFloat nameH = ceil(titleFont.lineHeight);
 
+            CGFloat rowY = 0.0;
             if (self.active) {
                 [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
                 if (self.subtitleView.superview != pill.contentView) {
@@ -1104,14 +1259,27 @@ static void BSCSBroadcastRefresh(void) {
                 CGSize subSz = self.subtitleView.bounds.size;
                 CGFloat rowGap = 1.5;
                 CGFloat totalStackH = nameH + rowGap + subSz.height;
-                CGFloat startY = floor((pillHeight - totalStackH) / 2.0);
-                self.pillNameLabel.frame = CGRectMake(innerPadX, startY, labelW, nameH);
-                self.subtitleView.frame = CGRectMake(floor((desiredWidth - subSz.width) / 2.0), startY + nameH + rowGap, subSz.width, subSz.height);
+                rowY = floor((pillHeight - totalStackH) / 2.0);
+                self.subtitleView.frame = CGRectMake(floor((desiredWidth - subSz.width) / 2.0), rowY + nameH + rowGap, subSz.width, subSz.height);
             } else {
                 if (self.subtitleView.superview == pill.contentView) {
                     [self.subtitleView removeFromSuperview];
                 }
-                self.pillNameLabel.frame = CGRectMake(innerPadX, floor((pillHeight - nameH) / 2.0), labelW, nameH);
+                rowY = floor((pillHeight - nameH) / 2.0);
+            }
+
+            self.pillNameLabel.textAlignment = (countText || hasIcon) ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+            self.pillNameLabel.frame = CGRectMake(rowStartX, rowY, usedNameW, nameH);
+            CGFloat curX = rowStartX + usedNameW;
+            if (countText) {
+                curX += countGap;
+                self.pillCountLabel.frame = CGRectMake(curX, rowY, countW, nameH);
+                curX += countW;
+            }
+            if (hasIcon) {
+                curX += iconGap;
+                CGFloat iconY = floor(rowY + (nameH - iconDim) / 2.0);
+                self.pillIconView.frame = CGRectMake(curX, iconY, iconDim, iconDim);
             }
             return;
         }
