@@ -189,6 +189,19 @@ int main(void) {
         chatVC.tabBarController = tab;
         CHECK([BSSChatSyncStatus findMainControllerFromChatController:chatVC] == mainVC);
 
+        // 7. Liquid Glass host version gating (only WeChat >= 8.0.80)
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:nil] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@""] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"invalid"] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"7.0.21"] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.0.50"] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.0.79"] == NO);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.0.80"] == YES);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.0.81"] == YES);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.0.100"] == YES);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"8.1.0"] == YES);
+        CHECK([BSSChatSyncStatus isLiquidGlassHostVersionSupported:@"9.0.0"] == YES);
+
         // Nil safety
         CHECK([BSSChatSyncStatus findMainControllerFromChatController:nil] == nil);
         CHECK([BSSChatSyncStatus stateFromMainController:nil sourceUsed:nil] == BSSChatSyncStateIdle);

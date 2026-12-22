@@ -221,6 +221,26 @@ static NSString *BSCSPrimaryTitleFromViewTree(id rootView) {
     return state == BSSChatSyncStateReceiving || state == BSSChatSyncStateConnecting;
 }
 
++ (BOOL)isLiquidGlassHostVersionSupported:(nullable NSString *)versionString {
+    if (![versionString isKindOfClass:NSString.class] || versionString.length == 0) return NO;
+    NSArray<NSString *> *parts = [versionString componentsSeparatedByString:@"."];
+    if (parts.count < 3) return NO;
+    NSInteger nums[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        NSString *p = parts[i];
+        if (p.length == 0) return NO;
+        NSScanner *scanner = [NSScanner scannerWithString:p];
+        NSInteger val = -1;
+        if (![scanner scanInteger:&val] || !scanner.isAtEnd || val < 0) return NO;
+        nums[i] = val;
+    }
+    if (nums[0] > 8) return YES;
+    if (nums[0] < 8) return NO;
+    if (nums[1] > 0) return YES;
+    if (nums[1] < 0) return NO;
+    return nums[2] >= 80;
+}
+
 + (BSSChatSyncState)stateFromMainController:(nullable id)controller sourceUsed:(NSString * _Nullable * _Nullable)sourceUsed {
     if (sourceUsed) *sourceUsed = nil;
     if (!controller) return BSSChatSyncStateIdle;
@@ -326,18 +346,76 @@ static NSString *BSCSPrimaryTitleFromViewTree(id rootView) {
 #if TARGET_OS_IPHONE
 
 static BOOL (^chatSyncStatusEnabled)(void);
+static BOOL (^chatTitleGlassEnabled)(void);
 static const void *chatSyncBindingKey = &chatSyncBindingKey;
 static __weak UIViewController *BSCSWeakMainController = nil;
 static NSHashTable<id> *BSCSLiveBindings = nil;
 static BOOL BSCSRefreshScheduled = NO;
 static BOOL BSCSLoggedNativeSpinner = NO;
+static BOOL BSCSLoggedGlassStatus = NO;
 
 static UIColor *BSCSSecondaryLabelColor(void) {
     id color = BSCSGetObject(NSClassFromString(@"WCColor"), @"secondaryLabelColor");
     return [color isKindOfClass:UIColor.class] ? color : UIColor.secondaryLabelColor;
 }
 
-static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView) {
+static BOOL BSCSRuntimeSupportsNativeLiquidGlass(void) {
+    NSString *hostVer = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    if (![BSSChatSyncStatus isLiquidGlassHostVersionSupported:hostVer]) return NO;
+    return NSClassFromString(@"UIGlassEffect") != nil;
+}
+
+// Strict 100% native iOS 26/27 UIGlassEffect — no fake blur fallback on older systems/WeChat.
+static UIVisualEffect *BSCSCreateNativeLiquidGlassEffect(void) {
+    if (!BSCSRuntimeSupportsNativeLiquidGlass()) return nil;
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (!glassClass) return nil;
+
+    id effect = nil;
+    SEL styleSel = NSSelectorFromString(@"effectWithStyle:");
+    if ([glassClass respondsToSelector:styleSel]) {
+        NSMethodSignature *sig = [glassClass methodSignatureForSelector:styleSel];
+        if (sig && sig.numberOfArguments == 3 && sig.methodReturnType[0] == '@') {
+            @try {
+                // 0 == UIGlassEffectStyleRegular (matches native Liquid Glass nav pills)
+                effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassClass, styleSel, 0);
+            } @catch (__unused NSException *e) {
+                effect = nil;
+            }
+        }
+    }
+    if (!effect) {
+        SEL plainSel = NSSelectorFromString(@"effect");
+        if ([glassClass respondsToSelector:plainSel]) {
+            @try {
+                effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, plainSel);
+            } @catch (__unused NSException *e) {
+                effect = nil;
+            }
+        }
+    }
+    if (!effect) {
+        @try {
+            effect = [[glassClass alloc] init];
+        } @catch (__unused NSException *e) {
+            effect = nil;
+        }
+    }
+    if (![effect isKindOfClass:UIVisualEffect.class]) return nil;
+
+    SEL interactiveSel = NSSelectorFromString(@"setInteractive:");
+    if ([effect respondsToSelector:interactiveSel]) {
+        NSMethodSignature *sig = [effect methodSignatureForSelector:interactiveSel];
+        if (sig && sig.numberOfArguments == 3 && !strcmp(sig.methodReturnType, "v")) {
+            @try {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(effect, interactiveSel, YES);
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return (UIVisualEffect *)effect;
+}
+
+static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree) {
     if (![rootView isKindOfClass:UIView.class]) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
     NSUInteger visited = 0;
@@ -348,7 +426,7 @@ static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         visited++;
-        if (v.hidden || v.alpha <= 0.01) continue;
+        if (v == ignoreSubtree || v.hidden || v.alpha <= 0.01) continue;
         if ([v isKindOfClass:UILabel.class]) {
             UILabel *label = (UILabel *)v;
             NSString *txt = [label.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -509,8 +587,6 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 
 @end
 
-// Zero-touch subtitle overlay placed on navigationBar directly beneath WeChat's
-// untouched native titleView so the peer's name NEVER shifts or breaks layout.
 @interface BSSSyncSubtitleView : UIView
 @property(nonatomic, strong) UIView *spinnerHost;
 @property(nonatomic, strong) BSSWeChatSpinnerView *fallbackSpinner;
@@ -706,6 +782,8 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 @interface BSSChatSyncBinding : NSObject
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, strong) BSSSyncSubtitleView *subtitleView;
+@property(nonatomic, strong, nullable) UIVisualEffectView *glassPillView;
+@property(nonatomic, weak, nullable) UILabel *shiftedNameLabel;
 @property(nonatomic, strong, nullable) NSMapTable<UIView *, NSNumber *> *fadedSecondaryViews;
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
@@ -749,6 +827,38 @@ static void BSCSBroadcastRefresh(void) {
     return _subtitleView;
 }
 
+- (BOOL)shouldShowLiquidGlass {
+    if (!chatTitleGlassEnabled || !chatTitleGlassEnabled()) return NO;
+    return BSCSRuntimeSupportsNativeLiquidGlass();
+}
+
+- (UIVisualEffectView *)ensureGlassPillView {
+    if (self.glassPillView) return self.glassPillView;
+    UIVisualEffect *effect = BSCSCreateNativeLiquidGlassEffect();
+    if (!effect) return nil;
+    UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:effect];
+    pill.userInteractionEnabled = YES;
+    pill.clipsToBounds = YES;
+    pill.layer.cornerCurve = kCACornerCurveContinuous;
+    self.glassPillView = pill;
+    if (!BSCSLoggedGlassStatus) {
+        BSCSLoggedGlassStatus = YES;
+        [BSSSettings.shared record:@"title glass native UIGlassEffect active=1"];
+    }
+    return pill;
+}
+
+- (void)removeGlassPillIfPresent {
+    if (self.shiftedNameLabel) {
+        self.shiftedNameLabel.transform = CGAffineTransformIdentity;
+        self.shiftedNameLabel = nil;
+    }
+    if (self.glassPillView) {
+        [self.glassPillView removeFromSuperview];
+        self.glassPillView = nil;
+    }
+}
+
 - (UIViewController *)resolveMainController {
     UIViewController *vc = self.controller;
     UIViewController *found = [BSSChatSyncStatus findMainControllerFromChatController:vc];
@@ -764,7 +874,7 @@ static void BSCSBroadcastRefresh(void) {
     CGRect nameRect = [nameLabel convertRect:nameLabel.bounds toView:titleView];
     CGFloat thresholdY = CGRectGetMidY(nameRect) + 2.0;
     for (UIView *sub in titleView.subviews) {
-        if (sub == nameLabel || [nameLabel isDescendantOfView:sub] || sub.hidden || sub.alpha <= 0.01) continue;
+        if (sub == self.glassPillView || sub == nameLabel || [nameLabel isDescendantOfView:sub] || sub.hidden || sub.alpha <= 0.01) continue;
         if (CGRectGetMinY(sub.frame) >= thresholdY) {
             if (!self.fadedSecondaryViews) {
                 self.fadedSecondaryViews = [NSMapTable weakToStrongObjectsMapTable];
@@ -786,19 +896,123 @@ static void BSCSBroadcastRefresh(void) {
     [self.fadedSecondaryViews removeAllObjects];
 }
 
-- (void)repositionIfNeeded {
-    if (!self.active) return;
+- (void)restoreShiftedNameLabel {
+    if (self.shiftedNameLabel) {
+        self.shiftedNameLabel.transform = CGAffineTransformIdentity;
+        self.shiftedNameLabel = nil;
+    }
+}
+
+- (void)updateGlassAndSubtitleLayout {
     UIViewController *vc = self.controller;
+    if (!vc || !vc.isViewLoaded) return;
     UINavigationBar *navBar = vc.navigationController.navigationBar;
     if (!navBar || !navBar.window) return;
+
+    UIView *titleView = vc.navigationItem.titleView;
+    BOOL wantGlass = [self shouldShowLiquidGlass] && [titleView isKindOfClass:UIView.class] && titleView.window == navBar.window;
+
+    if (!wantGlass) {
+        [self removeGlassPillIfPresent];
+    }
+
+    UILabel *nameLabel = wantGlass ? BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView) : BSCSFindPrimaryNameLabelInView(titleView, nil);
+
+    if (wantGlass && nameLabel && nameLabel.window == navBar.window) {
+        UIVisualEffectView *pill = [self ensureGlassPillView];
+        if (pill) {
+            titleView.clipsToBounds = NO;
+            if (pill.superview != titleView) {
+                [titleView insertSubview:pill atIndex:0];
+            } else if (titleView.subviews.firstObject != pill) {
+                [titleView sendSubviewToBack:pill];
+            }
+
+            // Temporarily reset transform to measure true native label geometry cleanly.
+            CGAffineTransform prevTransform = nameLabel.transform;
+            if (!CGAffineTransformIsIdentity(prevTransform)) {
+                nameLabel.transform = CGAffineTransformIdentity;
+            }
+            CGRect nameRectInTitle = [nameLabel convertRect:nameLabel.bounds toView:titleView];
+            CGRect nameRectInNav = [nameLabel convertRect:nameLabel.bounds toView:navBar];
+
+            BOOL hasLowerNativePill = NO;
+            if (!self.active) {
+                CGFloat thresholdY = CGRectGetMidY(nameRectInTitle) + 2.0;
+                for (UIView *sub in titleView.subviews) {
+                    if (sub == pill || sub == nameLabel || [nameLabel isDescendantOfView:sub] || sub.hidden || sub.alpha <= 0.01) continue;
+                    if (CGRectGetMinY(sub.frame) >= thresholdY) {
+                        hasLowerNativePill = YES;
+                        break;
+                    }
+                }
+            }
+
+            CGFloat contentWidth = nameRectInTitle.size.width;
+            if (self.active) {
+                contentWidth = MAX(contentWidth, self.subtitleView.bounds.size.width);
+            }
+
+            // Clamp glass capsule width so it never crowds the left back pill or right search/more pill.
+            CGFloat navWidth = navBar.bounds.size.width;
+            CGFloat maxSafeWidth = MAX(96.0, navWidth - 176.0);
+            CGFloat desiredWidth = MIN(maxSafeWidth, MAX(68.0, ceil(contentWidth) + 32.0));
+            CGFloat pillHeight = (self.active || hasLowerNativePill) ? 42.0 : 38.0;
+
+            // Keep capsule centered around the name, clamped inside safe horizontal margins in navBar.
+            CGFloat desiredMidXInNav = CGRectGetMidX(nameRectInNav);
+            CGFloat minCenterXInNav = 64.0 + desiredWidth / 2.0;
+            CGFloat maxCenterXInNav = (navWidth - 112.0) - desiredWidth / 2.0;
+            if (minCenterXInNav <= maxCenterXInNav) {
+                desiredMidXInNav = MIN(MAX(desiredMidXInNav, minCenterXInNav), maxCenterXInNav);
+            } else {
+                desiredMidXInNav = CGRectGetMidX(navBar.bounds);
+            }
+
+            CGPoint centerInNav = CGPointMake(desiredMidXInNav, CGRectGetMidY(navBar.bounds));
+            CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
+            pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
+                                    floor(centerInTitle.y - pillHeight / 2.0),
+                                    desiredWidth,
+                                    pillHeight);
+            pill.layer.cornerRadius = pillHeight / 2.0;
+
+            if (self.active) {
+                // Shift name slightly upward inside the capsule so both name and sync status
+                // sit cleanly centered inside the same Liquid Glass pill (Telegram style).
+                [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
+                CGFloat targetNameMidY = CGRectGetMinY(pill.frame) + 14.0;
+                CGFloat shiftY = targetNameMidY - CGRectGetMidY(nameRectInTitle);
+                shiftY = MIN(0.0, MAX(-8.0, shiftY));
+                nameLabel.transform = CGAffineTransformMakeTranslation(0.0, shiftY);
+                self.shiftedNameLabel = nameLabel;
+
+                if (self.subtitleView.superview != pill.contentView) {
+                    [pill.contentView addSubview:self.subtitleView];
+                }
+                self.subtitleView.hidden = NO;
+                CGSize subSz = self.subtitleView.bounds.size;
+                CGFloat subY = floor(pillHeight - subSz.height - 4.5);
+                self.subtitleView.frame = CGRectMake(floor((desiredWidth - subSz.width) / 2.0), subY, subSz.width, subSz.height);
+            } else {
+                [self restoreShiftedNameLabel];
+                if (self.subtitleView.superview == pill.contentView) {
+                    [self.subtitleView removeFromSuperview];
+                }
+            }
+            return;
+        }
+    }
+
+    // Non-Liquid-Glass path (WeChat < 8.0.80, iOS < 26, or user turned off glass):
+    // Zero glass added; sync subtitle stays locked to true screen center below name.
+    [self restoreShiftedNameLabel];
+    if (!self.active) return;
 
     if (self.subtitleView.superview != navBar) {
         [navBar addSubview:self.subtitleView];
     }
     [navBar bringSubviewToFront:self.subtitleView];
-
-    UIView *titleView = vc.navigationItem.titleView;
-    UILabel *nameLabel = BSCSFindPrimaryNameLabelInView(titleView);
 
     CGFloat centerX = CGRectGetMidX(navBar.bounds);
     CGFloat topY = navBar.bounds.size.height - self.subtitleView.bounds.size.height - 2.0;
@@ -806,8 +1020,6 @@ static void BSCSBroadcastRefresh(void) {
     if (nameLabel && nameLabel.window == navBar.window) {
         CGRect nameRect = [nameLabel convertRect:nameLabel.bounds toView:navBar];
         if (!CGRectIsEmpty(nameRect) && nameRect.size.width > 1.0 && nameRect.size.height > 1.0) {
-            // Keep centerX locked to the true horizontal center of the navigation bar/screen
-            // so long contact names or asymmetric right bar buttons never pull the indicator left.
             topY = CGRectGetMaxY(nameRect) + 1.5;
         }
         [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
@@ -817,9 +1029,14 @@ static void BSCSBroadcastRefresh(void) {
     self.subtitleView.frame = CGRectMake(floor(centerX - sz.width / 2.0), floor(topY), sz.width, sz.height);
 }
 
+- (void)repositionIfNeeded {
+    [self updateGlassAndSubtitleLayout];
+}
+
 - (void)startMonitoring {
     self.visible = YES;
     [self refreshNow];
+    [self updateGlassAndSubtitleLayout];
     if (!self.pollTimer) {
         __weak typeof(self) weakSelf = self;
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.35 repeats:YES block:^(__unused NSTimer *t) {
@@ -855,7 +1072,7 @@ static void BSCSBroadcastRefresh(void) {
     [self.subtitleView syncNativeSpinnerFromMainController:mainVC];
     [self.subtitleView applyState:state];
     self.subtitleView.hidden = NO;
-    [self repositionIfNeeded];
+    [self updateGlassAndSubtitleLayout];
 }
 
 - (void)hideSubtitle {
@@ -864,12 +1081,14 @@ static void BSCSBroadcastRefresh(void) {
         self.subtitleView.hidden = YES;
         [self.subtitleView removeFromSuperview];
         [self restoreFadedSecondarySubviews];
+        [self restoreShiftedNameLabel];
         if (self.lastState != BSSChatSyncStateIdle) {
             [BSSSettings.shared record:@"sync status state=0 restored=1"];
         }
     }
     self.active = NO;
     self.lastState = BSSChatSyncStateIdle;
+    [self updateGlassAndSubtitleLayout];
 }
 
 - (void)refreshNow {
@@ -877,6 +1096,7 @@ static void BSCSBroadcastRefresh(void) {
     if (!vc || !self.visible) return;
     if (!chatSyncStatusEnabled || !chatSyncStatusEnabled()) {
         if (self.active) [self hideSubtitle];
+        else [self updateGlassAndSubtitleLayout];
         return;
     }
     UIViewController *mainVC = [self resolveMainController];
@@ -886,6 +1106,8 @@ static void BSCSBroadcastRefresh(void) {
         [self applySyncState:state source:source mainController:mainVC];
     } else if (self.active) {
         [self hideSubtitle];
+    } else {
+        [self updateGlassAndSubtitleLayout];
     }
 }
 
@@ -893,6 +1115,7 @@ static void BSCSBroadcastRefresh(void) {
     [self.pollTimer invalidate];
     [self.subtitleView removeFromSuperview];
     [self restoreFadedSecondarySubviews];
+    [self removeGlassPillIfPresent];
 }
 
 @end
@@ -963,12 +1186,13 @@ static BOOL BSCSHookVoidInt(Class cls, SEL sel, void (^after)(UIViewController *
     return YES;
 }
 
-BOOL BSSInstallChatSyncStatus(BOOL (^enabled)(void)) {
+BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(void)) {
     static BOOL done = NO;
     if (done) return YES;
     Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
     if (!chatCls) return NO;
-    chatSyncStatusEnabled = [enabled copy];
+    chatSyncStatusEnabled = [syncEnabled copy];
+    chatTitleGlassEnabled = [glassEnabled copy];
 
     BOOL chatWillAppear = BSCSHookVoidBool(chatCls, @selector(viewWillAppear:), ^(UIViewController *vc) {
         [BSCSBindingFor(vc) startMonitoring];
@@ -1015,14 +1239,15 @@ BOOL BSSInstallChatSyncStatus(BOOL (^enabled)(void)) {
     }
 
     done = chatWillAppear || chatDidAppear;
-    [BSSSettings.shared record:[NSString stringWithFormat:@"sync status hooks main=%d chat=%d", mainHooked, done]];
+    [BSSSettings.shared record:[NSString stringWithFormat:@"sync status hooks main=%d chat=%d glassSupported=%d", mainHooked, done, BSCSRuntimeSupportsNativeLiquidGlass()]];
     return done;
 }
 
 #else
 
-BOOL BSSInstallChatSyncStatus(BOOL (^enabled)(void)) {
-    (void)enabled;
+BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(void)) {
+    (void)syncEnabled;
+    (void)glassEnabled;
     return NO;
 }
 

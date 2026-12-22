@@ -16,8 +16,9 @@ typedef NS_ENUM(NSInteger, BSSChatSyncState) {
 + (BSSChatSyncState)stateFromMainController:(nullable id)controller sourceUsed:(NSString * _Nullable * _Nullable)sourceUsed;
 + (nullable NSString *)primaryTitleFromController:(nullable id)controller;
 + (nullable id)findMainControllerFromChatController:(nullable id)chatController;
++ (BOOL)isLiquidGlassHostVersionSupported:(nullable NSString *)versionString;
 @end
 
-BOOL BSSInstallChatSyncStatus(BOOL (^enabled)(void));
+BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(void));
 
 NS_ASSUME_NONNULL_END

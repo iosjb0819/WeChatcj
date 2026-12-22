@@ -49,16 +49,16 @@ int main(void) {@autoreleasepool {
     });
     r=[[BSSSettings alloc] initWithDirectory:base];CHECK(r.available);CHECK([r.values[@"left"] boolValue]);CHECK(![r.values[@"right"] boolValue]);
     CHECK(![[r diagnosticReport] containsString:base]);
-    // Legacy 0.2.0 7-key snapshots must migrate cleanly with titleProfile and chatSyncStatus defaulting to YES.
+    // Legacy 0.2.0 7-key snapshots must migrate cleanly with titleProfile, chatSyncStatus and titleGlass defaulting to YES.
     base=Fresh();
     NSDictionary *legacy=@{@"schema":@1,@"revision":@5,@"values":@{@"left":@NO,@"right":@YES,@"jump":@YES,@"ownLeft":@3,@"peerLeft":@1,@"ownRight":@2,@"peerRight":@0}};
     [[NSFileManager defaultManager] createDirectoryAtPath:base withIntermediateDirectories:YES attributes:nil error:nil];
     for (NSString *n in @[@"settings.plist",@"settings.backup.plist"]) [legacy writeToFile:Path(base,n) atomically:YES];
     r=[[BSSSettings alloc] initWithDirectory:base];
-    CHECK(r.available);CHECK(![r.values[@"left"] boolValue]);CHECK([r.values[@"titleProfile"] boolValue]);CHECK([r.values[@"chatSyncStatus"] boolValue]);
-    CHECK([r setNumber:@NO forKey:@"titleProfile"]);CHECK([r setNumber:@NO forKey:@"chatSyncStatus"]);
+    CHECK(r.available);CHECK(![r.values[@"left"] boolValue]);CHECK([r.values[@"titleProfile"] boolValue]);CHECK([r.values[@"chatSyncStatus"] boolValue]);CHECK([r.values[@"titleGlass"] boolValue]);
+    CHECK([r setNumber:@NO forKey:@"titleProfile"]);CHECK([r setNumber:@NO forKey:@"chatSyncStatus"]);CHECK([r setNumber:@NO forKey:@"titleGlass"]);
     r=[[BSSSettings alloc] initWithDirectory:base];
-    CHECK(r.available);CHECK(![r.values[@"titleProfile"] boolValue]);CHECK(![r.values[@"chatSyncStatus"] boolValue]);
+    CHECK(r.available);CHECK(![r.values[@"titleProfile"] boolValue]);CHECK(![r.values[@"chatSyncStatus"] boolValue]);CHECK(![r.values[@"titleGlass"] boolValue]);
     Remove(base);
     // Malformed snapshots cannot silently activate defaults.
     base=Fresh();

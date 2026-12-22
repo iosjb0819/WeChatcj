@@ -151,26 +151,26 @@ static UITableViewCell *BSSettingsCell(void) {
 @implementation BSSPanel
 - (void)viewDidLoad {[super viewDidLoad];self.title=@"气泡滑动";}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {return 3;}
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {return section==2?4:3;}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {return section==2?5:3;}
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {return @[@"左滑",@"右滑",@""][section];}
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
     if (section!=2) return nil;
-    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。单击聊天顶部标题打开详情页，长按展开原生搜索；收发同步时顶栏同步显示收取状态。":BSSSettings.shared.status;
+    return BSSSettings.shared.available?@"纵向拖动可滚动聊天，横向拖动执行气泡动作。单击聊天顶部标题打开详情页，长按展开原生搜索；收发同步时顶栏同步显示收取状态，支持液态玻璃的微信版本可为顶栏标题添加原生液态玻璃底。":BSSSettings.shared.status;
 }
 - (NSString *)key:(NSIndexPath *)p {
-    if (p.section==2) return @[@"jump",@"titleProfile",@"chatSyncStatus"][p.row];
+    if (p.section==2) return @[@"jump",@"titleProfile",@"chatSyncStatus",@"titleGlass"][p.row];
     return (p.section==0?@[@"left",@"ownLeft",@"peerLeft"]:@[@"right",@"ownRight",@"peerRight"])[p.row];
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)p {
     UITableViewCell *c=BSSettingsCell();
-    if (p.section==2 && p.row==3) {
+    if (p.section==2 && p.row==4) {
         c.textLabel.text=@"配置与诊断";c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
         if (!BSSSettings.shared.available) c.detailTextLabel.text=@"读取异常";
         return c;
     }
     NSString *key=[self key:p];
     if (p.section==2 || p.row==0) {
-        c.textLabel.text=p.section==2?(@[@"引用跳转与阅读返回",@"标题单击详情 / 长按搜索",@"聊天顶栏同步收取状态"][p.row]):(p.section==0?@"启用左滑手势":@"启用右滑手势");
+        c.textLabel.text=p.section==2?(@[@"引用跳转与阅读返回",@"标题单击详情 / 长按搜索",@"聊天顶栏同步收取状态",@"聊天顶栏液态玻璃底"][p.row]):(p.section==0?@"启用左滑手势":@"启用右滑手势");
         UISwitch *sw=[UISwitch new];sw.on=[BSSSettings.shared.values[key] boolValue];sw.accessibilityIdentifier=key;sw.enabled=BSSSettings.shared.available;
         [sw addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];c.accessoryView=sw;c.selectionStyle=UITableViewCellSelectionStyleNone;
     } else {
@@ -186,7 +186,7 @@ static UITableViewCell *BSSettingsCell(void) {
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)p {
     [tv deselectRowAtIndexPath:p animated:YES];
-    if (p.section==2 && p.row==3) {
+    if (p.section==2 && p.row==4) {
         [self.navigationController pushViewController:[BSSDiagnosticsPanel new] animated:YES];return;
     }
     if (p.section==2 || p.row==0 || !BSSSettings.shared.available) return;
@@ -539,6 +539,7 @@ static BOOL BSHookTap(Class cls,NSString *name,BOOL (^intercept)(id,id)) {
 static BOOL BSJumpEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"jump"] boolValue];}
 static BOOL BSTitleProfileEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"titleProfile"] boolValue];}
 static BOOL BSChatSyncStatusEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"chatSyncStatus"] boolValue];}
+static BOOL BSTitleGlassEnabled(void) {return BSSSettings.shared.available && [BSSSettings.shared.values[@"titleGlass"] boolValue];}
 static BOOL BSJumpCell(UIView *cell) {
     id model=BSGet(cell,@"viewModel"),wrap=BSGet(model,@"messageWrap");
     id referred=BSGet(wrap,@"referingMessageWrap");
@@ -571,7 +572,7 @@ static BOOL BSJumpCell(UIView *cell) {
     BSRefreshBackGuards();
     BSSInstallReadingReturn(^BOOL{return BSJumpEnabled();});
     BSSInstallChatTitleProfile(^BOOL{return BSTitleProfileEnabled();});
-    BSSInstallChatSyncStatus(^BOOL{return BSChatSyncStatusEnabled();});
+    BSSInstallChatSyncStatus(^BOOL{return BSChatSyncStatusEnabled();}, ^BOOL{return BSTitleGlassEnabled();});
     if (!self.backInstallHook) {
         // WCPulse's UIView accessor is called when a new page-return pan is
         // installed. Refresh after its delegate and view have been configured.
