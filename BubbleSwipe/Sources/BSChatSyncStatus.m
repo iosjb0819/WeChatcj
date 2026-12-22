@@ -415,7 +415,7 @@ static UIVisualEffect *BSCSCreateNativeLiquidGlassEffect(void) {
     return (UIVisualEffect *)effect;
 }
 
-static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree) {
+static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree, UILabel *knownHiddenLabel) {
     if (![rootView isKindOfClass:UIView.class]) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
     NSUInteger visited = 0;
@@ -426,10 +426,12 @@ static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreS
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         visited++;
-        if (v == ignoreSubtree || v.hidden || v.alpha <= 0.01) continue;
+        if (v == ignoreSubtree || v.hidden) continue;
+        if (v.alpha <= 0.01 && v != knownHiddenLabel) continue;
         if ([v isKindOfClass:UILabel.class]) {
             UILabel *label = (UILabel *)v;
-            NSString *txt = [label.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSString *rawText = label.text.length > 0 ? label.text : label.attributedText.string;
+            NSString *txt = [rawText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if (txt.length > 0 && [BSSChatSyncStatus stateFromTitleText:txt] == BSSChatSyncStateIdle) {
                 CGFloat pt = label.font ? label.font.pointSize : 0.0;
                 if (!bestLabel || pt > bestFontSize) {
@@ -443,6 +445,95 @@ static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreS
         }
     }
     return bestLabel;
+}
+
+typedef struct {
+    CGFloat leftMaxX;
+    CGFloat rightMinX;
+    CGFloat pillHeight;
+    CGFloat pillMidY;
+} BSCSNavBarSidePillMetrics;
+
+static BSCSNavBarSidePillMetrics BSCSMeasureNavBarSidePills(UINavigationBar *navBar, UIView *titleView, UIView *ignoreView1, UIView *ignoreView2) {
+    CGFloat navW = navBar.bounds.size.width;
+    BSCSNavBarSidePillMetrics m;
+    m.leftMaxX = 60.0;
+    m.rightMinX = MAX(navW - 116.0, 120.0);
+    m.pillHeight = 44.0;
+    m.pillMidY = CGRectGetMidY(navBar.bounds);
+
+    if (!navBar || navW < 200.0) return m;
+
+    BOOL foundLeft = NO;
+    BOOL foundRight = NO;
+    CGFloat measuredLeftMaxX = 0.0;
+    CGFloat measuredRightMinX = navW;
+
+    // Prefer genuine glass / rounded pill subviews for exact height & centerline.
+    CGFloat glassHeightSum = 0.0;
+    CGFloat glassMidYSum = 0.0;
+    NSInteger glassCount = 0;
+    CGFloat anyHeightSum = 0.0;
+    CGFloat anyMidYSum = 0.0;
+    NSInteger anyCount = 0;
+
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:navBar.subviews];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 120) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+
+        if (v.hidden || v.alpha <= 0.01) continue;
+        if (v == titleView || (titleView && [v isDescendantOfView:titleView])) continue;
+        if (v == ignoreView1 || (ignoreView1 && [v isDescendantOfView:ignoreView1])) continue;
+        if (v == ignoreView2 || (ignoreView2 && [v isDescendantOfView:ignoreView2])) continue;
+
+        CGRect r = [v convertRect:v.bounds toView:navBar];
+        BOOL reasonablePillSize = (r.size.height >= 36.0 && r.size.height <= 52.0 && r.size.width >= 34.0 && r.size.width <= navW * 0.42);
+        if (reasonablePillSize) {
+            BOOL isLeft = (CGRectGetMinX(r) >= -2.0 && CGRectGetMaxX(r) <= navW * 0.42 && CGRectGetMidX(r) < navW * 0.35);
+            BOOL isRight = (CGRectGetMinX(r) >= navW * 0.58 && CGRectGetMaxX(r) <= navW + 2.0 && CGRectGetMidX(r) > navW * 0.65);
+            if (isLeft || isRight) {
+                if (isLeft) {
+                    foundLeft = YES;
+                    if (CGRectGetMaxX(r) > measuredLeftMaxX) measuredLeftMaxX = CGRectGetMaxX(r);
+                } else {
+                    foundRight = YES;
+                    if (CGRectGetMinX(r) < measuredRightMinX) measuredRightMinX = CGRectGetMinX(r);
+                }
+                BOOL isGlassOrRounded = [v isKindOfClass:UIVisualEffectView.class] || (v.layer.cornerRadius >= 16.0);
+                if (isGlassOrRounded) {
+                    glassHeightSum += r.size.height;
+                    glassMidYSum += CGRectGetMidY(r);
+                    glassCount++;
+                } else {
+                    anyHeightSum += r.size.height;
+                    anyMidYSum += CGRectGetMidY(r);
+                    anyCount++;
+                }
+            }
+        }
+        for (UIView *child in v.subviews) {
+            [queue addObject:child];
+        }
+    }
+
+    if (foundLeft && measuredLeftMaxX >= 36.0 && measuredLeftMaxX <= navW * 0.42) {
+        m.leftMaxX = measuredLeftMaxX;
+    }
+    if (foundRight && measuredRightMinX >= navW * 0.55 && measuredRightMinX <= navW - 36.0) {
+        m.rightMinX = measuredRightMinX;
+    }
+    if (glassCount > 0) {
+        m.pillHeight = round(glassHeightSum / glassCount);
+        m.pillMidY = glassMidYSum / glassCount;
+    } else if (anyCount > 0) {
+        m.pillHeight = round(anyHeightSum / anyCount);
+        m.pillMidY = anyMidYSum / anyCount;
+    }
+    m.pillHeight = MIN(48.0, MAX(42.0, m.pillHeight));
+    return m;
 }
 
 static UIView *BSCSFindNativeSpinnerInView(UIView *rootView) {
@@ -783,7 +874,9 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, strong) BSSSyncSubtitleView *subtitleView;
 @property(nonatomic, strong, nullable) UIVisualEffectView *glassPillView;
-@property(nonatomic, weak, nullable) UILabel *shiftedNameLabel;
+@property(nonatomic, strong, nullable) UILabel *pillNameLabel;
+@property(nonatomic, weak, nullable) UILabel *hiddenNativeNameLabel;
+@property(nonatomic) CGFloat hiddenNativeNameOrigAlpha;
 @property(nonatomic, strong, nullable) NSMapTable<UIView *, NSNumber *> *fadedSecondaryViews;
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
@@ -841,6 +934,15 @@ static void BSCSBroadcastRefresh(void) {
     pill.clipsToBounds = YES;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     self.glassPillView = pill;
+
+    UILabel *nameLabel = [UILabel new];
+    nameLabel.textAlignment = NSTextAlignmentCenter;
+    nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    nameLabel.numberOfLines = 1;
+    nameLabel.userInteractionEnabled = NO;
+    [pill.contentView addSubview:nameLabel];
+    self.pillNameLabel = nameLabel;
+
     if (!BSCSLoggedGlassStatus) {
         BSCSLoggedGlassStatus = YES;
         [BSSSettings.shared record:@"title glass native UIGlassEffect active=1"];
@@ -848,14 +950,34 @@ static void BSCSBroadcastRefresh(void) {
     return pill;
 }
 
-- (void)removeGlassPillIfPresent {
-    if (self.shiftedNameLabel) {
-        self.shiftedNameLabel.transform = CGAffineTransformIdentity;
-        self.shiftedNameLabel = nil;
+- (void)restoreHiddenNativeNameLabel {
+    if (self.hiddenNativeNameLabel) {
+        CGFloat restoreAlpha = self.hiddenNativeNameOrigAlpha > 0.01 ? self.hiddenNativeNameOrigAlpha : 1.0;
+        self.hiddenNativeNameLabel.alpha = restoreAlpha;
+        self.hiddenNativeNameLabel = nil;
     }
+}
+
+- (void)hideNativeNameLabel:(UILabel *)label {
+    if (self.hiddenNativeNameLabel && self.hiddenNativeNameLabel != label) {
+        [self restoreHiddenNativeNameLabel];
+    }
+    if (!label) return;
+    if (self.hiddenNativeNameLabel != label) {
+        self.hiddenNativeNameOrigAlpha = label.alpha > 0.01 ? label.alpha : 1.0;
+        self.hiddenNativeNameLabel = label;
+    }
+    if (label.alpha > 0.01) {
+        label.alpha = 0.0;
+    }
+}
+
+- (void)removeGlassPillIfPresent {
+    [self restoreHiddenNativeNameLabel];
     if (self.glassPillView) {
         [self.glassPillView removeFromSuperview];
         self.glassPillView = nil;
+        self.pillNameLabel = nil;
     }
 }
 
@@ -896,13 +1018,6 @@ static void BSCSBroadcastRefresh(void) {
     [self.fadedSecondaryViews removeAllObjects];
 }
 
-- (void)restoreShiftedNameLabel {
-    if (self.shiftedNameLabel) {
-        self.shiftedNameLabel.transform = CGAffineTransformIdentity;
-        self.shiftedNameLabel = nil;
-    }
-}
-
 - (void)updateGlassAndSubtitleLayout {
     UIViewController *vc = self.controller;
     if (!vc || !vc.isViewLoaded) return;
@@ -916,11 +1031,11 @@ static void BSCSBroadcastRefresh(void) {
         [self removeGlassPillIfPresent];
     }
 
-    UILabel *nameLabel = wantGlass ? BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView) : BSCSFindPrimaryNameLabelInView(titleView, nil);
+    UILabel *nameLabel = BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView, self.hiddenNativeNameLabel);
 
     if (wantGlass && nameLabel && nameLabel.window == navBar.window) {
         UIVisualEffectView *pill = [self ensureGlassPillView];
-        if (pill) {
+        if (pill && self.pillNameLabel) {
             titleView.clipsToBounds = NO;
             if (pill.superview != titleView) {
                 [titleView insertSubview:pill atIndex:0];
@@ -928,48 +1043,48 @@ static void BSCSBroadcastRefresh(void) {
                 [titleView sendSubviewToBack:pill];
             }
 
-            // Temporarily reset transform to measure true native label geometry cleanly.
-            CGAffineTransform prevTransform = nameLabel.transform;
-            if (!CGAffineTransformIsIdentity(prevTransform)) {
-                nameLabel.transform = CGAffineTransformIdentity;
+            NSString *rawTitle = nameLabel.text.length > 0 ? nameLabel.text : nameLabel.attributedText.string;
+            NSString *cleanTitle = [rawTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+            if (cleanTitle.length == 0) {
+                [self restoreHiddenNativeNameLabel];
+                pill.hidden = YES;
+                return;
             }
-            CGRect nameRectInTitle = [nameLabel convertRect:nameLabel.bounds toView:titleView];
-            CGRect nameRectInNav = [nameLabel convertRect:nameLabel.bounds toView:navBar];
+            pill.hidden = NO;
 
-            BOOL hasLowerNativePill = NO;
-            if (!self.active) {
-                CGFloat thresholdY = CGRectGetMidY(nameRectInTitle) + 2.0;
-                for (UIView *sub in titleView.subviews) {
-                    if (sub == pill || sub == nameLabel || [nameLabel isDescendantOfView:sub] || sub.hidden || sub.alpha <= 0.01) continue;
-                    if (CGRectGetMinY(sub.frame) >= thresholdY) {
-                        hasLowerNativePill = YES;
-                        break;
-                    }
-                }
-            }
+            // Mirror WeChat's live title text into our centered, right-ellipsis label inside the glass pill.
+            [self hideNativeNameLabel:nameLabel];
+            self.pillNameLabel.text = cleanTitle;
+            self.pillNameLabel.textColor = nameLabel.textColor ?: UIColor.labelColor;
+            self.pillNameLabel.font = self.active
+                ? [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold]
+                : [UIFont systemFontOfSize:16.5 weight:UIFontWeightSemibold];
 
-            CGFloat contentWidth = nameRectInTitle.size.width;
+            // Measure live left/right native Liquid Glass side pills so height & horizontal centerline match 1:1.
+            BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView);
+            CGFloat sideGap = 10.0;
+            CGFloat leftLimit = metrics.leftMaxX + sideGap;
+            CGFloat rightLimit = metrics.rightMinX - sideGap;
+            CGFloat maxPillWidth = MAX(80.0, rightLimit - leftLimit);
+            CGFloat pillHeight = metrics.pillHeight;
+
+            CGFloat innerPadX = 16.0;
+            CGSize naturalNameSize = [self.pillNameLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)];
+            CGFloat contentWidth = ceil(naturalNameSize.width);
             if (self.active) {
-                contentWidth = MAX(contentWidth, self.subtitleView.bounds.size.width);
+                contentWidth = MAX(contentWidth, ceil(self.subtitleView.bounds.size.width));
             }
+            CGFloat desiredWidth = MIN(maxPillWidth, MAX(76.0, contentWidth + innerPadX * 2.0));
 
-            // Clamp glass capsule width so it never crowds the left back pill or right search/more pill.
-            CGFloat navWidth = navBar.bounds.size.width;
-            CGFloat maxSafeWidth = MAX(96.0, navWidth - 176.0);
-            CGFloat desiredWidth = MIN(maxSafeWidth, MAX(68.0, ceil(contentWidth) + 32.0));
-            CGFloat pillHeight = (self.active || hasLowerNativePill) ? 42.0 : 38.0;
+            // Prefer true screen center when it fits cleanly between side pills; otherwise center in available gap.
+            CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
+            CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
+            CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
+            CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
+                ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
+                : (leftLimit + rightLimit) / 2.0;
 
-            // Keep capsule centered around the name, clamped inside safe horizontal margins in navBar.
-            CGFloat desiredMidXInNav = CGRectGetMidX(nameRectInNav);
-            CGFloat minCenterXInNav = 64.0 + desiredWidth / 2.0;
-            CGFloat maxCenterXInNav = (navWidth - 112.0) - desiredWidth / 2.0;
-            if (minCenterXInNav <= maxCenterXInNav) {
-                desiredMidXInNav = MIN(MAX(desiredMidXInNav, minCenterXInNav), maxCenterXInNav);
-            } else {
-                desiredMidXInNav = CGRectGetMidX(navBar.bounds);
-            }
-
-            CGPoint centerInNav = CGPointMake(desiredMidXInNav, CGRectGetMidY(navBar.bounds));
+            CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
             CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
             pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
                                     floor(centerInTitle.y - pillHeight / 2.0),
@@ -977,28 +1092,26 @@ static void BSCSBroadcastRefresh(void) {
                                     pillHeight);
             pill.layer.cornerRadius = pillHeight / 2.0;
 
-            if (self.active) {
-                // Shift name slightly upward inside the capsule so both name and sync status
-                // sit cleanly centered inside the same Liquid Glass pill (Telegram style).
-                [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
-                CGFloat targetNameMidY = CGRectGetMinY(pill.frame) + 14.0;
-                CGFloat shiftY = targetNameMidY - CGRectGetMidY(nameRectInTitle);
-                shiftY = MIN(0.0, MAX(-8.0, shiftY));
-                nameLabel.transform = CGAffineTransformMakeTranslation(0.0, shiftY);
-                self.shiftedNameLabel = nameLabel;
+            CGFloat labelW = MAX(20.0, desiredWidth - innerPadX * 2.0);
+            CGFloat nameH = ceil(self.pillNameLabel.font.lineHeight);
 
+            if (self.active) {
+                [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
                 if (self.subtitleView.superview != pill.contentView) {
                     [pill.contentView addSubview:self.subtitleView];
                 }
                 self.subtitleView.hidden = NO;
                 CGSize subSz = self.subtitleView.bounds.size;
-                CGFloat subY = floor(pillHeight - subSz.height - 4.5);
-                self.subtitleView.frame = CGRectMake(floor((desiredWidth - subSz.width) / 2.0), subY, subSz.width, subSz.height);
+                CGFloat rowGap = 1.5;
+                CGFloat totalStackH = nameH + rowGap + subSz.height;
+                CGFloat startY = floor((pillHeight - totalStackH) / 2.0);
+                self.pillNameLabel.frame = CGRectMake(innerPadX, startY, labelW, nameH);
+                self.subtitleView.frame = CGRectMake(floor((desiredWidth - subSz.width) / 2.0), startY + nameH + rowGap, subSz.width, subSz.height);
             } else {
-                [self restoreShiftedNameLabel];
                 if (self.subtitleView.superview == pill.contentView) {
                     [self.subtitleView removeFromSuperview];
                 }
+                self.pillNameLabel.frame = CGRectMake(innerPadX, floor((pillHeight - nameH) / 2.0), labelW, nameH);
             }
             return;
         }
@@ -1006,7 +1119,6 @@ static void BSCSBroadcastRefresh(void) {
 
     // Non-Liquid-Glass path (WeChat < 8.0.80, iOS < 26, or user turned off glass):
     // Zero glass added; sync subtitle stays locked to true screen center below name.
-    [self restoreShiftedNameLabel];
     if (!self.active) return;
 
     if (self.subtitleView.superview != navBar) {
@@ -1081,7 +1193,6 @@ static void BSCSBroadcastRefresh(void) {
         self.subtitleView.hidden = YES;
         [self.subtitleView removeFromSuperview];
         [self restoreFadedSecondarySubviews];
-        [self restoreShiftedNameLabel];
         if (self.lastState != BSSChatSyncStateIdle) {
             [BSSSettings.shared record:@"sync status state=0 restored=1"];
         }
