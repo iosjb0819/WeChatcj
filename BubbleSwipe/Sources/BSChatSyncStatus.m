@@ -575,11 +575,12 @@ typedef struct {
     CGFloat pillMidY;
 } BSCSNavBarSidePillMetrics;
 
-static BSCSNavBarSidePillMetrics BSCSMeasureNavBarSidePills(UINavigationBar *navBar, UIView *titleView, UIView *ignoreView1, UIView *ignoreView2) {
+static BSCSNavBarSidePillMetrics BSCSMeasureNavBarSidePills(UINavigationBar *navBar, UIView *titleView, UIView *ignoreView1, UIView *ignoreView2, NSUInteger rightItemCount) {
     CGFloat navW = navBar.bounds.size.width;
+    CGFloat fallbackRightInset = (rightItemCount >= 2) ? 124.0 : ((rightItemCount == 1) ? 64.0 : 16.0);
     BSCSNavBarSidePillMetrics m;
     m.leftMaxX = 60.0;
-    m.rightMinX = MAX(navW - 116.0, 120.0);
+    m.rightMinX = MAX(navW - fallbackRightInset, 120.0);
     m.pillHeight = 44.0;
     m.pillMidY = CGRectGetMidY(navBar.bounds);
 
@@ -1037,7 +1038,6 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
 @property(nonatomic) BOOL visible;
-@property(nonatomic) BOOL didPlayEntranceBounce;
 @property(nonatomic) BSSChatSyncState lastState;
 - (void)startMonitoring;
 - (void)stopMonitoringAndHide:(BOOL)hide;
@@ -1223,10 +1223,8 @@ static void BSCSBroadcastRefresh(void) {
         BSSGlassPillView *pill = [self ensureGlassPillView];
         if (pill && self.pillNameLabel && self.pillCountLabel && self.pillIconView) {
             titleView.clipsToBounds = NO;
-            BOOL justInserted = NO;
             if (pill.superview != titleView) {
                 [titleView insertSubview:pill atIndex:0];
-                justInserted = YES;
             } else if (titleView.subviews.firstObject != pill) {
                 [titleView sendSubviewToBack:pill];
             }
@@ -1280,16 +1278,19 @@ static void BSCSBroadcastRefresh(void) {
             }
 
             BOOL inNavWindow = (navBar && navBar.window && titleView.window == navBar.window);
-            CGFloat fallbackNavW = (navBar && navBar.bounds.size.width >= 200.0) ? navBar.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
-            BSCSNavBarSidePillMetrics metrics;
-            if (inNavWindow) {
-                metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView);
-            } else {
-                metrics.leftMaxX = 60.0;
-                metrics.rightMinX = MAX(fallbackNavW - 116.0, 120.0);
-                metrics.pillHeight = 44.0;
-                metrics.pillMidY = navBar ? CGRectGetMidY(navBar.bounds) : 22.0;
+            if (!inNavWindow) {
+                // Keep native bare text hidden and wait for frame-0 UINavigationBar layoutSubviews
+                // so the glass pill never renders at a guessed width or twitches on push.
+                pill.hidden = YES;
+                return;
             }
+            pill.hidden = NO;
+
+            NSUInteger rightItemCount = vc.navigationItem.rightBarButtonItems.count;
+            if (rightItemCount == 0 && vc.navigationItem.rightBarButtonItem != nil) {
+                rightItemCount = 1;
+            }
+            BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView, rightItemCount);
 
             CGFloat sideGap = 10.0;
             CGFloat leftLimit = metrics.leftMaxX + sideGap;
@@ -1321,19 +1322,14 @@ static void BSCSBroadcastRefresh(void) {
             }
             CGFloat desiredWidth = MIN(maxPillWidth, MAX(76.0, contentWidth + innerPadX * 2.0));
 
-            CGPoint centerInTitle;
-            if (inNavWindow) {
-                CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
-                CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
-                CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
-                CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
-                    ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
-                    : (leftLimit + rightLimit) / 2.0;
-                CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
-                centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
-            } else {
-                centerInTitle = CGPointMake(CGRectGetMidX(titleView.bounds), CGRectGetMidY(titleView.bounds));
-            }
+            CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
+            CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
+            CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
+            CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
+                ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
+                : (leftLimit + rightLimit) / 2.0;
+            CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
+            CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
 
             [UIView performWithoutAnimation:^{
                 CGAffineTransform savedTransform = pill.transform;
@@ -1381,22 +1377,6 @@ static void BSCSBroadcastRefresh(void) {
                 curX += iconGap;
                 CGFloat iconY = floor(rowY + (nameH - iconDim) / 2.0);
                 self.pillIconView.frame = CGRectMake(curX, iconY, iconDim, iconDim);
-            }
-
-            // Native-style spring entrance bounce when first appearing on push into chat.
-            if (justInserted && !self.didPlayEntranceBounce) {
-                self.didPlayEntranceBounce = YES;
-                pill.transform = CGAffineTransformMakeScale(0.90, 0.90);
-                pill.alpha = 0.0;
-                [UIView animateWithDuration:0.38
-                                      delay:0.0
-                     usingSpringWithDamping:0.68
-                      initialSpringVelocity:0.55
-                                    options:UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
-                    pill.transform = CGAffineTransformIdentity;
-                    pill.alpha = 1.0;
-                } completion:nil];
             }
             return;
         }
@@ -1635,6 +1615,23 @@ BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(vo
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
             BSCSBroadcastRefresh();
         }];
+    }
+
+    // Hook UINavigationBar layoutSubviews so our glass capsule adapts synchronously in the
+    // exact same render frame whenever native side buttons (e.g. "•••" or "🔍 •••") lay out.
+    Method navLayoutMethod = class_getInstanceMethod(UINavigationBar.class, @selector(layoutSubviews));
+    if (BSCSValidVoidMethod(navLayoutMethod, 2, NO)) {
+        IMP origNavLayout = method_getImplementation(navLayoutMethod);
+        class_replaceMethod(UINavigationBar.class, @selector(layoutSubviews), imp_implementationWithBlock(^(UINavigationBar *bar) {
+            ((void (*)(id, SEL))origNavLayout)(bar, @selector(layoutSubviews));
+            if (!BSCSLiveBindings.count) return;
+            for (BSSChatSyncBinding *binding in BSCSLiveBindings.allObjects) {
+                UIViewController *bvc = binding.controller;
+                if (bvc && bvc.navigationController.navigationBar == bar && bvc.navigationItem.titleView.window == bar.window) {
+                    [binding repositionIfNeeded];
+                }
+            }
+        }), method_getTypeEncoding(navLayoutMethod));
     }
 
     done = chatWillAppear || chatDidAppear;
