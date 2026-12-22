@@ -423,6 +423,51 @@ static BOOL BSCSLooksLikeMemberCountText(NSString *txt) {
     return [txt rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location != NSNotFound;
 }
 
+static NSString *BSCSTruncateTextTightToFitWidth(NSString *text, UIFont *font, CGFloat maxWidth, CGFloat *outWidth) {
+    if (!text.length || !font) {
+        if (outWidth) *outWidth = 0.0;
+        return @"";
+    }
+    NSDictionary *attrs = @{NSFontAttributeName: font};
+    CGFloat fullW = ceil([text sizeWithAttributes:attrs].width);
+    if (fullW <= maxWidth) {
+        if (outWidth) *outWidth = fullW;
+        return text;
+    }
+    NSString *ellipsis = @"...";
+    CGFloat ellipsisW = ceil([ellipsis sizeWithAttributes:attrs].width);
+    if (maxWidth <= ellipsisW) {
+        if (outWidth) *outWidth = ellipsisW;
+        return ellipsis;
+    }
+    NSMutableArray<NSNumber *> *ends = [NSMutableArray array];
+    NSUInteger idx = 0;
+    while (idx < text.length) {
+        NSRange r = [text rangeOfComposedCharacterSequenceAtIndex:idx];
+        idx = NSMaxRange(r);
+        [ends addObject:@(idx)];
+    }
+    NSInteger lo = 0;
+    NSInteger hi = (NSInteger)ends.count - 1;
+    NSString *bestStr = ellipsis;
+    CGFloat bestW = ellipsisW;
+    while (lo <= hi) {
+        NSInteger mid = (lo + hi) / 2;
+        NSUInteger cutLen = ends[mid].unsignedIntegerValue;
+        NSString *candidate = [[text substringToIndex:cutLen] stringByAppendingString:ellipsis];
+        CGFloat w = ceil([candidate sizeWithAttributes:attrs].width);
+        if (w <= maxWidth) {
+            bestStr = candidate;
+            bestW = w;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (outWidth) *outWidth = bestW;
+    return bestStr;
+}
+
 static UILabel *BSCSFindPrimaryNameLabelInView(UIView *rootView, UIView *ignoreSubtree, NSMapTable<UIView *, NSNumber *> *knownHiddenViews) {
     if (![rootView isKindOfClass:UIView.class]) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
@@ -946,10 +991,44 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 
 @end
 
+@interface BSSGlassPillView : UIVisualEffectView
+@end
+
+@implementation BSSGlassPillView
+
+- (void)animatePressed:(BOOL)pressed {
+    CGAffineTransform target = pressed ? CGAffineTransformMakeScale(1.045, 1.045) : CGAffineTransformIdentity;
+    [UIView animateWithDuration:(pressed ? 0.16 : 0.40)
+                          delay:0.0
+         usingSpringWithDamping:(pressed ? 0.80 : 0.56)
+          initialSpringVelocity:(pressed ? 0.35 : 0.55)
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self.transform = target;
+    } completion:nil];
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self animatePressed:YES];
+    [super touchesBegan:touches withEvent:event];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self animatePressed:NO];
+    [super touchesEnded:touches withEvent:event];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self animatePressed:NO];
+    [super touchesCancelled:touches withEvent:event];
+}
+
+@end
+
 @interface BSSChatSyncBinding : NSObject
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, strong) BSSSyncSubtitleView *subtitleView;
-@property(nonatomic, strong, nullable) UIVisualEffectView *glassPillView;
+@property(nonatomic, strong, nullable) BSSGlassPillView *glassPillView;
 @property(nonatomic, strong, nullable) UILabel *pillNameLabel;
 @property(nonatomic, strong, nullable) UILabel *pillCountLabel;
 @property(nonatomic, strong, nullable) UIImageView *pillIconView;
@@ -958,6 +1037,7 @@ static UIView *BSCSFindNativeSpinnerFromMainController(UIViewController *mainVC)
 @property(nonatomic, strong, nullable) NSTimer *pollTimer;
 @property(nonatomic) BOOL active;
 @property(nonatomic) BOOL visible;
+@property(nonatomic) BOOL didPlayEntranceBounce;
 @property(nonatomic) BSSChatSyncState lastState;
 - (void)startMonitoring;
 - (void)stopMonitoringAndHide:(BOOL)hide;
@@ -1002,11 +1082,11 @@ static void BSCSBroadcastRefresh(void) {
     return BSCSRuntimeSupportsNativeLiquidGlass();
 }
 
-- (UIVisualEffectView *)ensureGlassPillView {
+- (BSSGlassPillView *)ensureGlassPillView {
     if (self.glassPillView) return self.glassPillView;
     UIVisualEffect *effect = BSCSCreateNativeLiquidGlassEffect();
     if (!effect) return nil;
-    UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:effect];
+    BSSGlassPillView *pill = [[BSSGlassPillView alloc] initWithEffect:effect];
     pill.userInteractionEnabled = YES;
     pill.clipsToBounds = YES;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
@@ -1014,7 +1094,7 @@ static void BSCSBroadcastRefresh(void) {
 
     UILabel *nameLabel = [UILabel new];
     nameLabel.textAlignment = NSTextAlignmentCenter;
-    nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    nameLabel.lineBreakMode = NSLineBreakByClipping;
     nameLabel.numberOfLines = 1;
     nameLabel.userInteractionEnabled = NO;
     [pill.contentView addSubview:nameLabel];
@@ -1128,12 +1208,10 @@ static void BSCSBroadcastRefresh(void) {
 
 - (void)updateGlassAndSubtitleLayout {
     UIViewController *vc = self.controller;
-    if (!vc || !vc.isViewLoaded) return;
+    if (!vc) return;
     UINavigationBar *navBar = vc.navigationController.navigationBar;
-    if (!navBar || !navBar.window) return;
-
     UIView *titleView = vc.navigationItem.titleView;
-    BOOL wantGlass = [self shouldShowLiquidGlass] && [titleView isKindOfClass:UIView.class] && titleView.window == navBar.window;
+    BOOL wantGlass = [self shouldShowLiquidGlass] && [titleView isKindOfClass:UIView.class];
 
     if (!wantGlass) {
         [self removeGlassPillIfPresent];
@@ -1141,12 +1219,14 @@ static void BSCSBroadcastRefresh(void) {
 
     UILabel *nameLabel = BSCSFindPrimaryNameLabelInView(titleView, self.glassPillView, self.hiddenNativeRowViews);
 
-    if (wantGlass && nameLabel && nameLabel.window == navBar.window) {
-        UIVisualEffectView *pill = [self ensureGlassPillView];
+    if (wantGlass && nameLabel) {
+        BSSGlassPillView *pill = [self ensureGlassPillView];
         if (pill && self.pillNameLabel && self.pillCountLabel && self.pillIconView) {
             titleView.clipsToBounds = NO;
+            BOOL justInserted = NO;
             if (pill.superview != titleView) {
                 [titleView insertSubview:pill atIndex:0];
+                justInserted = YES;
             } else if (titleView.subviews.firstObject != pill) {
                 [titleView sendSubviewToBack:pill];
             }
@@ -1161,7 +1241,7 @@ static void BSCSBroadcastRefresh(void) {
             pill.hidden = NO;
 
             // Collect same-row native companions (e.g. group member count "(371)" and mute bell icon)
-            // so we render all of them cleanly inside the glass pill with zero overlap.
+            // and hide them immediately from frame 0 so bare text never flashes before the glass pill.
             UILabel *nativeCountLabel = nil;
             UIImageView *nativeIconView = nil;
             NSMutableArray<UIView *> *rowViewsToHide = [NSMutableArray arrayWithObject:nameLabel];
@@ -1172,10 +1252,6 @@ static void BSCSBroadcastRefresh(void) {
                 ? [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold]
                 : [UIFont systemFontOfSize:16.5 weight:UIFontWeightSemibold];
             UIColor *titleColor = nameLabel.textColor ?: UIColor.labelColor;
-
-            self.pillNameLabel.text = cleanTitle;
-            self.pillNameLabel.textColor = titleColor;
-            self.pillNameLabel.font = titleFont;
 
             NSString *countText = nil;
             if (nativeCountLabel) {
@@ -1203,8 +1279,18 @@ static void BSCSBroadcastRefresh(void) {
                 self.pillIconView.image = nil;
             }
 
-            // Measure live left/right native Liquid Glass side pills so height & horizontal centerline match 1:1.
-            BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView);
+            BOOL inNavWindow = (navBar && navBar.window && titleView.window == navBar.window);
+            CGFloat fallbackNavW = (navBar && navBar.bounds.size.width >= 200.0) ? navBar.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
+            BSCSNavBarSidePillMetrics metrics;
+            if (inNavWindow) {
+                metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView);
+            } else {
+                metrics.leftMaxX = 60.0;
+                metrics.rightMinX = MAX(fallbackNavW - 116.0, 120.0);
+                metrics.pillHeight = 44.0;
+                metrics.pillMidY = navBar ? CGRectGetMidY(navBar.bounds) : 22.0;
+            }
+
             CGFloat sideGap = 10.0;
             CGFloat leftLimit = metrics.leftMaxX + sideGap;
             CGFloat rightLimit = metrics.rightMinX - sideGap;
@@ -1212,40 +1298,55 @@ static void BSCSBroadcastRefresh(void) {
             CGFloat pillHeight = metrics.pillHeight;
 
             CGFloat innerPadX = 16.0;
-            CGFloat naturalNameW = ceil([self.pillNameLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)].width);
             CGFloat countW = countText ? ceil([self.pillCountLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)].width) : 0.0;
-            CGFloat countGap = countText ? 2.0 : 0.0;
+            CGFloat countGap = countText ? 1.0 : 0.0;
             CGFloat iconDim = hasIcon ? (self.active ? 13.0 : 14.5) : 0.0;
-            CGFloat iconGap = hasIcon ? 4.0 : 0.0;
+            CGFloat iconGap = hasIcon ? 3.5 : 0.0;
+            CGFloat fixedSuffixW = countGap + countW + iconGap + iconDim;
 
-            CGFloat naturalRowW = naturalNameW + countGap + countW + iconGap + iconDim;
-            CGFloat contentWidth = naturalRowW;
+            // Compute exact tight drawn width of name (with grapheme-safe "..." truncation when needed)
+            // so "(371)" sits right next to "..." with zero empty gap even when wide emoji are truncated.
+            CGFloat maxPossibleNameW = MAX(24.0, (maxPillWidth - innerPadX * 2.0) - fixedSuffixW);
+            CGFloat tightNameW = 0.0;
+            NSString *displayTitle = BSCSTruncateTextTightToFitWidth(cleanTitle, titleFont, maxPossibleNameW, &tightNameW);
+
+            self.pillNameLabel.text = displayTitle;
+            self.pillNameLabel.textColor = titleColor;
+            self.pillNameLabel.font = titleFont;
+
+            CGFloat actualRowW = tightNameW + fixedSuffixW;
+            CGFloat contentWidth = actualRowW;
             if (self.active) {
                 contentWidth = MAX(contentWidth, ceil(self.subtitleView.bounds.size.width));
             }
             CGFloat desiredWidth = MIN(maxPillWidth, MAX(76.0, contentWidth + innerPadX * 2.0));
 
-            // Prefer true screen center when it fits cleanly between side pills; otherwise center in available gap.
-            CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
-            CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
-            CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
-            CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
-                ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
-                : (leftLimit + rightLimit) / 2.0;
+            CGPoint centerInTitle;
+            if (inNavWindow) {
+                CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
+                CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
+                CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
+                CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
+                    ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
+                    : (leftLimit + rightLimit) / 2.0;
+                CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
+                centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
+            } else {
+                centerInTitle = CGPointMake(CGRectGetMidX(titleView.bounds), CGRectGetMidY(titleView.bounds));
+            }
 
-            CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
-            CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
-            pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
-                                    floor(centerInTitle.y - pillHeight / 2.0),
-                                    desiredWidth,
-                                    pillHeight);
-            pill.layer.cornerRadius = pillHeight / 2.0;
+            [UIView performWithoutAnimation:^{
+                CGAffineTransform savedTransform = pill.transform;
+                BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
+                if (hasTransform) pill.transform = CGAffineTransformIdentity;
+                pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
+                                        floor(centerInTitle.y - pillHeight / 2.0),
+                                        desiredWidth,
+                                        pillHeight);
+                pill.layer.cornerRadius = pillHeight / 2.0;
+                if (hasTransform) pill.transform = savedTransform;
+            }];
 
-            CGFloat availW = MAX(20.0, desiredWidth - innerPadX * 2.0);
-            CGFloat fixedSuffixW = countGap + countW + iconGap + iconDim;
-            CGFloat maxNameW = MAX(24.0, availW - fixedSuffixW);
-            CGFloat usedNameW = MIN(naturalNameW, maxNameW);
-            CGFloat actualRowW = usedNameW + fixedSuffixW;
             CGFloat rowStartX = floor((desiredWidth - actualRowW) / 2.0);
             CGFloat nameH = ceil(titleFont.lineHeight);
 
@@ -1269,8 +1370,8 @@ static void BSCSBroadcastRefresh(void) {
             }
 
             self.pillNameLabel.textAlignment = (countText || hasIcon) ? NSTextAlignmentLeft : NSTextAlignmentCenter;
-            self.pillNameLabel.frame = CGRectMake(rowStartX, rowY, usedNameW, nameH);
-            CGFloat curX = rowStartX + usedNameW;
+            self.pillNameLabel.frame = CGRectMake(rowStartX, rowY, tightNameW, nameH);
+            CGFloat curX = rowStartX + tightNameW;
             if (countText) {
                 curX += countGap;
                 self.pillCountLabel.frame = CGRectMake(curX, rowY, countW, nameH);
@@ -1280,6 +1381,22 @@ static void BSCSBroadcastRefresh(void) {
                 curX += iconGap;
                 CGFloat iconY = floor(rowY + (nameH - iconDim) / 2.0);
                 self.pillIconView.frame = CGRectMake(curX, iconY, iconDim, iconDim);
+            }
+
+            // Native-style spring entrance bounce when first appearing on push into chat.
+            if (justInserted && !self.didPlayEntranceBounce) {
+                self.didPlayEntranceBounce = YES;
+                pill.transform = CGAffineTransformMakeScale(0.90, 0.90);
+                pill.alpha = 0.0;
+                [UIView animateWithDuration:0.38
+                                      delay:0.0
+                     usingSpringWithDamping:0.68
+                      initialSpringVelocity:0.55
+                                    options:UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    pill.transform = CGAffineTransformIdentity;
+                    pill.alpha = 1.0;
+                } completion:nil];
             }
             return;
         }
@@ -1473,6 +1590,9 @@ BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(vo
     chatSyncStatusEnabled = [syncEnabled copy];
     chatTitleGlassEnabled = [glassEnabled copy];
 
+    BSCSHookVoid0(chatCls, @selector(viewDidLoad), ^(UIViewController *vc) {
+        [BSCSBindingFor(vc) repositionIfNeeded];
+    });
     BOOL chatWillAppear = BSCSHookVoidBool(chatCls, @selector(viewWillAppear:), ^(UIViewController *vc) {
         [BSCSBindingFor(vc) startMonitoring];
     });
