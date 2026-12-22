@@ -658,6 +658,42 @@ static BSCSNavBarSidePillMetrics BSCSMeasureNavBarSidePills(UINavigationBar *nav
     return m;
 }
 
+// Cache settled side-pill metrics per (navWidth, rightItemCount) so push/pop transitions NEVER
+// measure moving or outgoing buttons from the previous page (root cause of the 3-step jitter).
+static NSMutableDictionary<NSString *, NSValue *> *BSCSCachedSideMetrics = nil;
+
+static BSCSNavBarSidePillMetrics BSCSResolveStableSidePillMetrics(UINavigationBar *navBar,
+                                                                  UIView *titleView,
+                                                                  UIView *ignoreView1,
+                                                                  UIView *ignoreView2,
+                                                                  NSUInteger rightItemCount,
+                                                                  BOOL inTransition) {
+    CGFloat navW = navBar.bounds.size.width;
+    NSUInteger bucket = (rightItemCount >= 2) ? 2 : rightItemCount;
+    NSString *key = [NSString stringWithFormat:@"%.0f_%lu", round(navW), (unsigned long)bucket];
+    if (!BSCSCachedSideMetrics) BSCSCachedSideMetrics = [NSMutableDictionary dictionary];
+
+    if (inTransition) {
+        NSValue *cached = BSCSCachedSideMetrics[key];
+        if (cached) {
+            BSCSNavBarSidePillMetrics m;
+            [cached getValue:&m];
+            return m;
+        }
+        CGFloat fallbackRightInset = (rightItemCount >= 2) ? 120.0 : ((rightItemCount == 1) ? 62.0 : 16.0);
+        BSCSNavBarSidePillMetrics m;
+        m.leftMaxX = 60.0;
+        m.rightMinX = MAX(navW - fallbackRightInset, 120.0);
+        m.pillHeight = 44.0;
+        m.pillMidY = CGRectGetMidY(navBar.bounds);
+        return m;
+    }
+
+    BSCSNavBarSidePillMetrics measured = BSCSMeasureNavBarSidePills(navBar, titleView, ignoreView1, ignoreView2, rightItemCount);
+    BSCSCachedSideMetrics[key] = [NSValue valueWithBytes:&measured objCType:@encode(BSCSNavBarSidePillMetrics)];
+    return measured;
+}
+
 static UIView *BSCSFindNativeSpinnerInView(UIView *rootView) {
     if (![rootView isKindOfClass:UIView.class]) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
@@ -1290,7 +1326,8 @@ static void BSCSBroadcastRefresh(void) {
             if (rightItemCount == 0 && vc.navigationItem.rightBarButtonItem != nil) {
                 rightItemCount = 1;
             }
-            BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView, rightItemCount);
+            BOOL inTransition = (vc.transitionCoordinator != nil);
+            BSCSNavBarSidePillMetrics metrics = BSCSResolveStableSidePillMetrics(navBar, titleView, pill, self.subtitleView, rightItemCount, inTransition);
 
             // Symmetric centering: always lock capsule center to true screen center and expand
             // evenly to both sides using the larger occupied side margin (adapts automatically
@@ -1330,18 +1367,24 @@ static void BSCSBroadcastRefresh(void) {
             CGFloat pillMidXInNav = CGRectGetMidX(navBar.bounds);
             CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
             CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
+            CGRect targetFrame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
+                                            floor(centerInTitle.y - pillHeight / 2.0),
+                                            desiredWidth,
+                                            pillHeight);
 
-            [UIView performWithoutAnimation:^{
-                CGAffineTransform savedTransform = pill.transform;
-                BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
-                if (hasTransform) pill.transform = CGAffineTransformIdentity;
-                pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
-                                        floor(centerInTitle.y - pillHeight / 2.0),
-                                        desiredWidth,
-                                        pillHeight);
-                pill.layer.cornerRadius = pillHeight / 2.0;
-                if (hasTransform) pill.transform = savedTransform;
-            }];
+            if (fabs(pill.frame.origin.x - targetFrame.origin.x) >= 1.0 ||
+                fabs(pill.frame.origin.y - targetFrame.origin.y) >= 1.0 ||
+                fabs(pill.frame.size.width - targetFrame.size.width) >= 1.0 ||
+                fabs(pill.frame.size.height - targetFrame.size.height) >= 1.0) {
+                [UIView performWithoutAnimation:^{
+                    CGAffineTransform savedTransform = pill.transform;
+                    BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
+                    if (hasTransform) pill.transform = CGAffineTransformIdentity;
+                    pill.frame = targetFrame;
+                    pill.layer.cornerRadius = pillHeight / 2.0;
+                    if (hasTransform) pill.transform = savedTransform;
+                }];
+            }
 
             CGFloat rowStartX = floor((desiredWidth - actualRowW) / 2.0);
             CGFloat nameH = ceil(titleFont.lineHeight);
@@ -1584,6 +1627,11 @@ static void BSCSUpdateMainFrameGlassPill(UIViewController *mainVC) {
         return;
     }
 
+    // Never re-measure or move the home pill mid-push/pop transition.
+    if (mainVC.transitionCoordinator != nil && pill && pill.superview == titleView && !pill.hidden) {
+        return;
+    }
+
     if (!pill) {
         UIVisualEffect *effect = BSCSCreateNativeLiquidGlassEffect();
         if (!effect) return;
@@ -1617,7 +1665,8 @@ static void BSCSUpdateMainFrameGlassPill(UIViewController *mainVC) {
 
     NSUInteger rightItemCount = mainVC.navigationItem.rightBarButtonItems.count;
     if (rightItemCount == 0 && mainVC.navigationItem.rightBarButtonItem != nil) rightItemCount = 1;
-    BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, nil, rightItemCount);
+    BOOL inTransition = (mainVC.transitionCoordinator != nil);
+    BSCSNavBarSidePillMetrics metrics = BSCSResolveStableSidePillMetrics(navBar, titleView, pill, nil, rightItemCount, inTransition);
 
     CGFloat navW = navBar.bounds.size.width;
     CGFloat sideGap = 8.0;
@@ -1630,18 +1679,24 @@ static void BSCSUpdateMainFrameGlassPill(UIViewController *mainVC) {
 
     CGPoint centerInNav = CGPointMake(CGRectGetMidX(navBar.bounds), metrics.pillMidY);
     CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
+    CGRect targetFrame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
+                                    floor(centerInTitle.y - pillHeight / 2.0),
+                                    desiredWidth,
+                                    pillHeight);
 
-    [UIView performWithoutAnimation:^{
-        CGAffineTransform savedTransform = pill.transform;
-        BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
-        if (hasTransform) pill.transform = CGAffineTransformIdentity;
-        pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
-                                floor(centerInTitle.y - pillHeight / 2.0),
-                                desiredWidth,
-                                pillHeight);
-        pill.layer.cornerRadius = pillHeight / 2.0;
-        if (hasTransform) pill.transform = savedTransform;
-    }];
+    if (fabs(pill.frame.origin.x - targetFrame.origin.x) >= 1.0 ||
+        fabs(pill.frame.origin.y - targetFrame.origin.y) >= 1.0 ||
+        fabs(pill.frame.size.width - targetFrame.size.width) >= 1.0 ||
+        fabs(pill.frame.size.height - targetFrame.size.height) >= 1.0) {
+        [UIView performWithoutAnimation:^{
+            CGAffineTransform savedTransform = pill.transform;
+            BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
+            if (hasTransform) pill.transform = CGAffineTransformIdentity;
+            pill.frame = targetFrame;
+            pill.layer.cornerRadius = pillHeight / 2.0;
+            if (hasTransform) pill.transform = savedTransform;
+        }];
+    }
 }
 
 BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(void)) {
