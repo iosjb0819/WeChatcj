@@ -1562,6 +1562,88 @@ static BOOL BSCSHookVoidInt(Class cls, SEL sel, void (^after)(UIViewController *
     return YES;
 }
 
+static const void *mainGlassPillKey = &mainGlassPillKey;
+
+static void BSCSUpdateMainFrameGlassPill(UIViewController *mainVC) {
+    if (![mainVC isKindOfClass:UIViewController.class]) return;
+    BSSGlassPillView *pill = objc_getAssociatedObject(mainVC, mainGlassPillKey);
+    BOOL wantGlass = (chatTitleGlassEnabled && chatTitleGlassEnabled() && BSCSRuntimeSupportsNativeLiquidGlass());
+    UIView *titleView = mainVC.navigationItem.titleView;
+    UINavigationBar *navBar = mainVC.navigationController.navigationBar;
+
+    if (!wantGlass || ![titleView isKindOfClass:UIView.class]) {
+        if (pill) {
+            [pill removeFromSuperview];
+            objc_setAssociatedObject(mainVC, mainGlassPillKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+
+    if (!navBar || !navBar.window || titleView.window != navBar.window) {
+        if (pill) pill.hidden = YES;
+        return;
+    }
+
+    if (!pill) {
+        UIVisualEffect *effect = BSCSCreateNativeLiquidGlassEffect();
+        if (!effect) return;
+        pill = [[BSSGlassPillView alloc] initWithEffect:effect];
+        pill.userInteractionEnabled = YES;
+        pill.clipsToBounds = YES;
+        pill.layer.cornerCurve = kCACornerCurveContinuous;
+        objc_setAssociatedObject(mainVC, mainGlassPillKey, pill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    titleView.clipsToBounds = NO;
+    if (pill.superview != titleView) {
+        [titleView insertSubview:pill atIndex:0];
+    } else if (titleView.subviews.firstObject != pill) {
+        [titleView sendSubviewToBack:pill];
+    }
+
+    // Measure visible native title content ("微信", "微信(71)", or spinner + "收取中") without hiding it.
+    CGRect contentUnion = CGRectNull;
+    for (UIView *sub in titleView.subviews) {
+        if (sub == pill || sub.hidden || sub.alpha <= 0.01) continue;
+        if (CGRectIsEmpty(sub.frame) || sub.frame.size.width < 1.0 || sub.frame.size.height < 1.0) continue;
+        contentUnion = CGRectIsNull(contentUnion) ? sub.frame : CGRectUnion(contentUnion, sub.frame);
+    }
+    CGFloat contentW = CGRectIsNull(contentUnion) ? ceil(titleView.bounds.size.width) : ceil(contentUnion.size.width);
+    if (contentW < 10.0) {
+        pill.hidden = YES;
+        return;
+    }
+    pill.hidden = NO;
+
+    NSUInteger rightItemCount = mainVC.navigationItem.rightBarButtonItems.count;
+    if (rightItemCount == 0 && mainVC.navigationItem.rightBarButtonItem != nil) rightItemCount = 1;
+    BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, nil, rightItemCount);
+
+    CGFloat navW = navBar.bounds.size.width;
+    CGFloat sideGap = 8.0;
+    CGFloat leftOccupied = metrics.leftMaxX + sideGap;
+    CGFloat rightOccupied = (navW - metrics.rightMinX) + sideGap;
+    CGFloat symmetricMargin = MAX(leftOccupied, rightOccupied);
+    CGFloat maxPillWidth = MAX(80.0, navW - symmetricMargin * 2.0);
+    CGFloat pillHeight = metrics.pillHeight;
+    CGFloat desiredWidth = MIN(maxPillWidth, MAX(76.0, contentW + 32.0));
+
+    CGPoint centerInNav = CGPointMake(CGRectGetMidX(navBar.bounds), metrics.pillMidY);
+    CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
+
+    [UIView performWithoutAnimation:^{
+        CGAffineTransform savedTransform = pill.transform;
+        BOOL hasTransform = !CGAffineTransformIsIdentity(savedTransform);
+        if (hasTransform) pill.transform = CGAffineTransformIdentity;
+        pill.frame = CGRectMake(floor(centerInTitle.x - desiredWidth / 2.0),
+                                floor(centerInTitle.y - pillHeight / 2.0),
+                                desiredWidth,
+                                pillHeight);
+        pill.layer.cornerRadius = pillHeight / 2.0;
+        if (hasTransform) pill.transform = savedTransform;
+    }];
+}
+
 BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(void)) {
     static BOOL done = NO;
     if (done) return YES;
@@ -1597,10 +1679,13 @@ BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(vo
     if (mainCls) {
         void (^onMainUpdate)(UIViewController *) = ^(UIViewController *vc) {
             BSCSWeakMainController = vc;
+            BSCSUpdateMainFrameGlassPill(vc);
             BSCSBroadcastRefresh();
         };
         mainHooked |= BSCSHookVoid0(mainCls, @selector(viewDidLoad), onMainUpdate);
         mainHooked |= BSCSHookVoidBool(mainCls, @selector(viewWillAppear:), onMainUpdate);
+        mainHooked |= BSCSHookVoidBool(mainCls, @selector(viewDidAppear:), onMainUpdate);
+        mainHooked |= BSCSHookVoid0(mainCls, @selector(viewDidLayoutSubviews), onMainUpdate);
         mainHooked |= BSCSHookVoidObj(mainCls, @selector(setTitle:), onMainUpdate);
         for (NSString *selName in @[@"updateTitle", @"updateTitleView", @"onSyncEnd", @"onNewSyncEnd", @"onNewSyncBegin", @"onAuthOK"]) {
             mainHooked |= BSCSHookVoid0(mainCls, NSSelectorFromString(selName), onMainUpdate);
@@ -1613,17 +1698,22 @@ BOOL BSSInstallChatSyncStatus(BOOL (^syncEnabled)(void), BOOL (^glassEnabled)(vo
 
     for (NSNotificationName name in @[UIApplicationWillEnterForegroundNotification, UIApplicationDidBecomeActiveNotification]) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            if (BSCSWeakMainController) BSCSUpdateMainFrameGlassPill(BSCSWeakMainController);
             BSCSBroadcastRefresh();
         }];
     }
 
-    // Hook UINavigationBar layoutSubviews so our glass capsule adapts synchronously in the
-    // exact same render frame whenever native side buttons (e.g. "•••" or "🔍 •••") lay out.
+    // Hook UINavigationBar layoutSubviews so both home & chat glass capsules adapt synchronously
+    // in the exact same render frame whenever native side buttons lay out.
     Method navLayoutMethod = class_getInstanceMethod(UINavigationBar.class, @selector(layoutSubviews));
     if (BSCSValidVoidMethod(navLayoutMethod, 2, NO)) {
         IMP origNavLayout = method_getImplementation(navLayoutMethod);
         class_replaceMethod(UINavigationBar.class, @selector(layoutSubviews), imp_implementationWithBlock(^(UINavigationBar *bar) {
             ((void (*)(id, SEL))origNavLayout)(bar, @selector(layoutSubviews));
+            UIViewController *mainVC = BSCSWeakMainController;
+            if (mainVC && mainVC.navigationController.navigationBar == bar && mainVC.navigationItem.titleView.window == bar.window) {
+                BSCSUpdateMainFrameGlassPill(mainVC);
+            }
             if (!BSCSLiveBindings.count) return;
             for (BSSChatSyncBinding *binding in BSCSLiveBindings.allObjects) {
                 UIViewController *bvc = binding.controller;
