@@ -806,7 +806,8 @@ static void BSCSBroadcastRefresh(void) {
     if (nameLabel && nameLabel.window == navBar.window) {
         CGRect nameRect = [nameLabel convertRect:nameLabel.bounds toView:navBar];
         if (!CGRectIsEmpty(nameRect) && nameRect.size.width > 1.0 && nameRect.size.height > 1.0) {
-            centerX = CGRectGetMidX(nameRect);
+            // Keep centerX locked to the true horizontal center of the navigation bar/screen
+            // so long contact names or asymmetric right bar buttons never pull the indicator left.
             topY = CGRectGetMaxY(nameRect) + 1.5;
         }
         [self fadeLowerSecondarySubviewsInTitleView:titleView nameLabel:nameLabel];
