@@ -1292,13 +1292,18 @@ static void BSCSBroadcastRefresh(void) {
             }
             BSCSNavBarSidePillMetrics metrics = BSCSMeasureNavBarSidePills(navBar, titleView, pill, self.subtitleView, rightItemCount);
 
-            CGFloat sideGap = 10.0;
-            CGFloat leftLimit = metrics.leftMaxX + sideGap;
-            CGFloat rightLimit = metrics.rightMinX - sideGap;
-            CGFloat maxPillWidth = MAX(80.0, rightLimit - leftLimit);
+            // Symmetric centering: always lock capsule center to true screen center and expand
+            // evenly to both sides using the larger occupied side margin (adapts automatically
+            // whether right side has 1 button "•••" or 2 buttons "🔍 •••").
+            CGFloat navW = navBar.bounds.size.width;
+            CGFloat sideGap = 8.0;
+            CGFloat leftOccupied = metrics.leftMaxX + sideGap;
+            CGFloat rightOccupied = (navW - metrics.rightMinX) + sideGap;
+            CGFloat symmetricMargin = MAX(leftOccupied, rightOccupied);
+            CGFloat maxPillWidth = MAX(80.0, navW - symmetricMargin * 2.0);
             CGFloat pillHeight = metrics.pillHeight;
 
-            CGFloat innerPadX = 16.0;
+            CGFloat innerPadX = 15.0;
             CGFloat countW = countText ? ceil([self.pillCountLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillHeight)].width) : 0.0;
             CGFloat countGap = countText ? 1.0 : 0.0;
             CGFloat iconDim = hasIcon ? (self.active ? 13.0 : 14.5) : 0.0;
@@ -1322,12 +1327,7 @@ static void BSCSBroadcastRefresh(void) {
             }
             CGFloat desiredWidth = MIN(maxPillWidth, MAX(76.0, contentWidth + innerPadX * 2.0));
 
-            CGFloat screenCenterX = CGRectGetMidX(navBar.bounds);
-            CGFloat minCenterX = leftLimit + desiredWidth / 2.0;
-            CGFloat maxCenterX = rightLimit - desiredWidth / 2.0;
-            CGFloat pillMidXInNav = (minCenterX <= maxCenterX)
-                ? MIN(MAX(screenCenterX, minCenterX), maxCenterX)
-                : (leftLimit + rightLimit) / 2.0;
+            CGFloat pillMidXInNav = CGRectGetMidX(navBar.bounds);
             CGPoint centerInNav = CGPointMake(pillMidXInNav, metrics.pillMidY);
             CGPoint centerInTitle = [navBar convertPoint:centerInNav toView:titleView];
 
