@@ -189,8 +189,8 @@ static MFMediaAsset *MFExtractMediaAsset(id mediaItem) {
     }
     asset.thumbURL = thumbURL;
 
-    asset.localImagePath = MFFirstNonEmptyString(mediaItem, @[@"pathForImage", @"pathForData", @"tmpPathForImage", @"localPath"]);
-    asset.localVideoPath = MFFirstNonEmptyString(mediaItem, @[@"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath", @"livePhotoVideoPath"]);
+    asset.localImagePath = MFFirstNonEmptyString(mediaItem, @[@"pathForImage", @"getPathForImage", @"pathForData", @"tmpPathForImage", @"localPath"]);
+    asset.localVideoPath = MFFirstNonEmptyString(mediaItem, @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath", @"livePhotoVideoPath"]);
 
     NSInteger mType = MFSafeInteger(mediaItem, @"type", 0);
     asset.mediaType = mType;
@@ -278,6 +278,12 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
     payload.title = MFFirstNonEmptyString(contentObj, @[@"title", @"linkTitle"]);
     payload.desc = MFFirstNonEmptyString(contentObj, @[@"desc", @"linkDesc", @"summary"]);
     payload.webURL = MFFirstNonEmptyString(contentObj, @[@"contentUrl", @"url", @"linkUrl"]);
+    if (payload.title.length == 0) {
+        id finderItem = MFSafeValue(contentObj, @"finderShareItem") ?: MFSafeValue(contentObj, @"finderLiveShareItem") ?: MFSafeValue(contentObj, @"megaVideoShareItem");
+        if (finderItem) {
+            payload.title = MFFirstNonEmptyString(finderItem, @[@"desc", @"nickname", @"title"]) ?: @"视频号";
+        }
+    }
 
     id appInfo = MFSafeValue(dataItem, @"appInfo") ?: MFSafeValue(contentObj, @"appInfo");
     if (appInfo) {

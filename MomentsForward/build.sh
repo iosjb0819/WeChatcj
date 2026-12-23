@@ -15,7 +15,7 @@ build/MomentsForwardTests
 for ARCH in arm64 arm64e; do
   "$CLANG" -target "$ARCH-apple-ios15.0" -isysroot "$IOSSDK" \
     -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-    -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics \
+    -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -framework AVFoundation \
     -install_name @rpath/MomentsForward.dylib \
     Sources/MFDataExtractor.m Sources/MFPluginRegistration.m Sources/MFForwardPlugin.m Sources/MomentsForward.m \
     -o "build/MomentsForward-$ARCH.dylib"

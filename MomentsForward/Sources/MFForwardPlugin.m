@@ -2,6 +2,7 @@
 #import "MFDataExtractor.h"
 #import "MFVersion.h"
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <string.h>
@@ -237,6 +238,110 @@ static id MFBuildNativeImageObject(UIImage *image, NSString * _Nullable liveVide
     return mmImage;
 }
 
+static unsigned long long MFValidLocalFileSize(NSString * _Nullable path) {
+    if (path.length == 0) return 0;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) return 0;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    return [attrs fileSize];
+}
+
+static UIImage * _Nullable MFExtractFirstFrameFromVideoPath(NSString *videoPath) {
+    if (videoPath.length == 0) return nil;
+    NSURL *url = [NSURL fileURLWithPath:videoPath];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVAssetImageGenerator *gen = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(720, 720);
+    NSError *err = nil;
+    CGImageRef cgImg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&err];
+    if (!cgImg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cgImg];
+    CGImageRelease(cgImg);
+    return img;
+}
+
+static id _Nullable MFBuildNativeSightDraft(NSString *videoPath, MFForwardPayload *payload) {
+    unsigned long long fsize = MFValidLocalFileSize(videoPath);
+    Class sightDraftCls = NSClassFromString(@"SightDraft");
+    Class sightItemCls = NSClassFromString(@"SightDraftItem");
+    if (!sightDraftCls || fsize < 1024) {
+        MFDiagnosticLog(@"SightDraft skip: cls=%@ size=%llu", sightDraftCls ? @"YES" : @"NO", fsize);
+        return nil;
+    }
+
+    UIImage *thumb = MFExtractFirstFrameFromVideoPath(videoPath);
+    if (!thumb && payload.mediaAssets.firstObject.thumbURL.length > 0) {
+        NSData *td = MFLoadDataForURLString(payload.mediaAssets.firstObject.thumbURL);
+        if (td.length > 0) thumb = [UIImage imageWithData:td];
+    }
+    NSURL *fileURL = [NSURL fileURLWithPath:videoPath];
+
+    // 1. Try SightDraft class factories first.
+    Class metaDraft = object_getClass(sightDraftCls);
+    SEL urlFactory = NSSelectorFromString(@"draftWithVideoURL:");
+    if (MFIsConcreteInstanceMethod(metaDraft, urlFactory)) {
+        @try {
+            id d = ((id (*)(id, SEL, id))objc_msgSend)(sightDraftCls, urlFactory, fileURL);
+            if (d) {
+                MFDiagnosticLog(@"SightDraft built via draftWithVideoURL: size=%llu thumb=%@", fsize, thumb ? @"YES" : @"NO");
+                return d;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    SEL pathFactory = NSSelectorFromString(@"draftWithVideoPath:");
+    if (MFIsConcreteInstanceMethod(metaDraft, pathFactory)) {
+        @try {
+            id d = ((id (*)(id, SEL, id))objc_msgSend)(sightDraftCls, pathFactory, videoPath);
+            if (d) {
+                MFDiagnosticLog(@"SightDraft built via draftWithVideoPath: size=%llu thumb=%@", fsize, thumb ? @"YES" : @"NO");
+                return d;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    // 2. Build SightDraft + SightDraftItem manually.
+    id draft = [[sightDraftCls alloc] init];
+    id item = nil;
+    if (sightItemCls) {
+        Class metaItem = object_getClass(sightItemCls);
+        SEL subSceneFactory = NSSelectorFromString(@"draftItemWithThumbImg:andPath:inSubScene:");
+        SEL simpleFactory = NSSelectorFromString(@"draftItemWithThumbImg:andPath:");
+        if (MFIsConcreteInstanceMethod(metaItem, subSceneFactory)) {
+            @try {
+                item = ((id (*)(id, SEL, id, id, unsigned int))objc_msgSend)(sightItemCls, subSceneFactory, thumb, videoPath, 0);
+            } @catch (__unused NSException *e) {}
+        }
+        if (!item && MFIsConcreteInstanceMethod(metaItem, simpleFactory)) {
+            @try {
+                item = ((id (*)(id, SEL, id, id))objc_msgSend)(sightItemCls, simpleFactory, thumb, videoPath);
+            } @catch (__unused NSException *e) {}
+        }
+        if (!item) {
+            item = [[sightItemCls alloc] init];
+            MFSafeSetValue(item, @"setVideoPath:", videoPath);
+            if (thumb) MFSafeSetValue(item, @"setThumbImg:", thumb);
+        }
+    }
+
+    if (item) {
+        SEL addItemSel = NSSelectorFromString(@"addItem:");
+        if (MFIsConcreteInstanceMethod(sightDraftCls, addItemSel)) {
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(draft, addItemSel, item);
+                MFDiagnosticLog(@"SightDraft built via addItem: size=%llu thumb=%@", fsize, thumb ? @"YES" : @"NO");
+                return draft;
+            } @catch (__unused NSException *e) {}
+        }
+        MFSafeSetValue(draft, @"setItemAry:", [NSMutableArray arrayWithObject:item]);
+        MFDiagnosticLog(@"SightDraft built via setItemAry: size=%llu thumb=%@", fsize, thumb ? @"YES" : @"NO");
+        return draft;
+    }
+
+    MFDiagnosticLog(@"SightDraft fallback failed size=%llu itemCls=%@", fsize, sightItemCls ? @"YES" : @"NO");
+    return nil;
+}
+
 static Class MFResolveCommitClass(BOOL preferForward) {
     NSArray<NSString *> *candidates = preferForward
         ? @[@"WCForwardViewController", @"WCNewCommitViewController", @"WCCommitViewController"]
@@ -374,19 +479,9 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
     if (!vc && preparedVideoPath.length > 0) {
         SEL sightSel = NSSelectorFromString(@"initWithSightDraft:");
         SEL videoSel = NSSelectorFromString(@"initWithVideoPath:");
-        if (MFIsConcreteInstanceMethod(commitCls, videoSel)) {
-            @try {
-                id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], videoSel, preparedVideoPath);
-                if ([obj isKindOfClass:UIViewController.class]) {
-                    vc = (UIViewController *)obj;
-                }
-            } @catch (__unused NSException *e) {}
-        }
-        if (!vc && MFIsConcreteInstanceMethod(commitCls, sightSel)) {
-            Class sightDraftCls = NSClassFromString(@"SightDraft");
-            if (sightDraftCls) {
-                id draft = [[sightDraftCls alloc] init];
-                MFSafeSetValue(draft, @"setVideoPath:", preparedVideoPath);
+        if (MFIsConcreteInstanceMethod(commitCls, sightSel)) {
+            id draft = MFBuildNativeSightDraft(preparedVideoPath, payload);
+            if (draft) {
                 @try {
                     id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], sightSel, draft);
                     if ([obj isKindOfClass:UIViewController.class]) {
@@ -394,6 +489,14 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
                     }
                 } @catch (__unused NSException *e) {}
             }
+        }
+        if (!vc && MFIsConcreteInstanceMethod(commitCls, videoSel)) {
+            @try {
+                id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], videoSel, preparedVideoPath);
+                if ([obj isKindOfClass:UIViewController.class]) {
+                    vc = (UIViewController *)obj;
+                }
+            } @catch (__unused NSException *e) {}
         }
     }
 
@@ -503,11 +606,15 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
             }
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
-            if (first.localVideoPath.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:first.localVideoPath]) {
+            if (MFValidLocalFileSize(first.localVideoPath) > 1024) {
                 preparedVideoPath = first.localVideoPath;
             } else if (first.videoURL.length > 0) {
                 preparedVideoPath = MFDownloadToTempFile(first.videoURL, @"mp4");
             }
+            MFDiagnosticLog(@"Prepared video path=%@ size=%llu url=%@",
+                            preparedVideoPath.lastPathComponent ?: @"nil",
+                            MFValidLocalFileSize(preparedVideoPath),
+                            first.videoURL.length > 0 ? @"YES" : @"NO");
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
