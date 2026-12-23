@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import "MFDataExtractor.h"
+#import "MFPluginRegistration.h"
 
 static int gPassed = 0;
 static int gFailed = 0;
@@ -60,14 +61,42 @@ static void MFAssert(BOOL condition, const char *name) {
 @implementation MockDataItem
 @end
 
+@interface MockPluginsMgr : NSObject
+@property (nonatomic, copy) NSString *registeredTitle;
+@property (nonatomic, copy) NSString *registeredVersion;
+@property (nonatomic, copy) NSString *registeredController;
+@property (nonatomic, assign) NSInteger callCount;
+- (void)registerControllerWithTitle:(NSString *)title version:(NSString *)version controller:(NSString *)controller;
+@end
+@implementation MockPluginsMgr
+- (void)registerControllerWithTitle:(NSString *)title version:(NSString *)version controller:(NSString *)controller {
+    self.registeredTitle = title;
+    self.registeredVersion = version;
+    self.registeredController = controller;
+    self.callCount++;
+}
+@end
+
 int main(void) {
     @autoreleasepool {
-        // 1. Host check
-        MFAssert(MFIsSupportedWeChatHost(@{@"CFBundleIdentifier": @"com.tencent.xin"}), "host_wechat_accepted");
-        MFAssert(!MFIsSupportedWeChatHost(@{@"CFBundleIdentifier": @"com.apple.mobilesafari"}), "host_other_rejected");
-        MFAssert(!MFIsSupportedWeChatHost(nil), "host_nil_rejected");
+        // 1. Host check (stock WeChat, cloned/re-signed WeChat, .appex exclusion)
+        MFAssert(MFIsSupportedWeChatBundle(@{@"CFBundleIdentifier": @"com.tencent.xin"}, @"/App/WeChat.app", NO), "host_stock_wechat");
+        MFAssert(MFIsSupportedWeChatBundle(@{@"CFBundleIdentifier": @"com.custom.clone", @"CFBundleExecutable": @"WeChat"}, @"/App/WeChat.app", NO), "host_cloned_wechat_by_exec");
+        MFAssert(MFIsSupportedWeChatBundle(@{@"CFBundleIdentifier": @"com.custom.clone"}, @"/App/WeChat.app", YES), "host_cloned_wechat_by_class");
+        MFAssert(!MFIsSupportedWeChatBundle(@{@"CFBundleExecutable": @"WeChat"}, @"/App/Share.appex", YES), "host_appex_rejected");
+        MFAssert(!MFIsSupportedWeChatBundle(@{@"CFBundleIdentifier": @"com.apple.mobilesafari"}, @"/App/Safari.app", NO), "host_other_rejected");
+        MFAssert(!MFIsSupportedWeChatBundle(nil, nil, NO), "host_nil_rejected");
 
-        // 2. Pure text Moments post
+        // 2. Plugin registration into WCPluginsMgr
+        MockPluginsMgr *mgr = [[MockPluginsMgr alloc] init];
+        MFPluginRegistration *reg = [[MFPluginRegistration alloc] initWithControllerName:@"MFSettingsViewController"];
+        MFAssert([reg registerWithManager:mgr], "plugin_reg_succeeds");
+        MFAssert(reg.registered, "plugin_reg_flag");
+        MFAssert([mgr.registeredTitle isEqualToString:@"朋友圈转发"], "plugin_reg_title");
+        MFAssert([mgr.registeredController isEqualToString:@"MFSettingsViewController"], "plugin_reg_controller");
+        MFAssert([reg registerWithManager:mgr] && mgr.callCount == 1, "plugin_reg_idempotent");
+
+        // 3. Pure text Moments post
         MockContentObj *textObj = [[MockContentObj alloc] init];
         textObj.type = 2;
         MockDataItem *textItem = [[MockDataItem alloc] init];
@@ -80,7 +109,7 @@ int main(void) {
         MFAssert(pText.hasForwardableContent, "text_forwardable");
         MFAssert([pText.kindDisplayName isEqualToString:@"纯文字"], "text_display");
 
-        // 3. Multi-image Moments post
+        // 4. Multi-image Moments post
         MockMediaItem *img1 = [[MockMediaItem alloc] init];
         img1.tid = @"m1";
         img1.type = 2;
@@ -102,7 +131,7 @@ int main(void) {
         MFAssert([pImg.kindDisplayName isEqualToString:@"多图"], "images_display");
         MFAssert([pImg.mediaAssets.firstObject.imageURL isEqualToString:@"file:///tmp/1.jpg"], "images_first_url");
 
-        // 4. Short video Moments post
+        // 5. Short video Moments post
         MockMediaItem *vid = [[MockMediaItem alloc] init];
         vid.tid = @"v1";
         vid.type = 6;
@@ -121,7 +150,7 @@ int main(void) {
         MFAssert([pVid.mediaAssets.firstObject.videoURL isEqualToString:@"file:///tmp/video.mp4"], "video_url");
         MFAssert([pVid.mediaAssets.firstObject.imageURL isEqualToString:@"file:///tmp/thumb.jpg"], "video_thumb_as_image");
 
-        // 5. Live Photo Moments post
+        // 6. Live Photo Moments post
         MockLiveInfo *liveInfo = [[MockLiveInfo alloc] init];
         liveInfo.videoUrl = @"file:///tmp/live.mov";
         MockMediaItem *lp = [[MockMediaItem alloc] init];
@@ -142,7 +171,7 @@ int main(void) {
         MFAssert([pLP.mediaAssets.firstObject.videoURL isEqualToString:@"file:///tmp/live.mov"], "live_photo_video_url");
         MFAssert([pLP.mediaAssets.firstObject.imageURL isEqualToString:@"file:///tmp/live.heic"], "live_photo_image_url");
 
-        // 6. Web link / Official Account article
+        // 7. Web link / Official Account article
         MockContentObj *linkObj = [[MockContentObj alloc] init];
         linkObj.type = 3;
         linkObj.title = @"好文章";
@@ -157,7 +186,7 @@ int main(void) {
         MFAssert([pLink.title isEqualToString:@"好文章"], "link_title");
         MFAssert([pLink.webURL isEqualToString:@"article://demo/item-1"], "link_url");
 
-        // 7. Music post
+        // 8. Music post
         MockContentObj *musicObj = [[MockContentObj alloc] init];
         musicObj.type = 4;
         musicObj.title = @"稻香";
@@ -168,7 +197,7 @@ int main(void) {
         MFForwardPayload *pMusic = MFExtractPayload(musicItem);
         MFAssert(pMusic.kind == MFContentKindMusic, "music_kind");
 
-        // 8. Mini Program post
+        // 9. Mini Program post
         MockWeappInfo *weapp = [[MockWeappInfo alloc] init];
         weapp.userName = @"gh_1234567890ab@app";
         weapp.pagePath = @"pages/index/index";
@@ -184,7 +213,7 @@ int main(void) {
         MFAssert([pMP.miniProgramUsername isEqualToString:@"gh_1234567890ab@app"], "miniprogram_username");
         MFAssert([pMP.miniProgramPath isEqualToString:@"pages/index/index"], "miniprogram_path");
 
-        // 9. Safety checks on missing / non-existent selectors and nil
+        // 10. Safety checks on missing / non-existent selectors and nil
         MFAssert(MFExtractPayload(nil) == nil, "nil_item_safe");
         MFAssert(MFSafeString(textItem, @"nonExistentSelectorXYZ") == nil, "missing_selector_safe");
         MFAssert(MFSafeInteger(textItem, @"nonExistentIntXYZ", -1) == -1, "missing_int_safe");

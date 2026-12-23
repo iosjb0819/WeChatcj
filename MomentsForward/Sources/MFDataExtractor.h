@@ -72,10 +72,22 @@ MFContentKind MFClassifyContentType(NSInteger rawType,
 /// Check whether a runtime class/selector combination represents a concrete (non-abstract) method.
 BOOL MFIsConcreteInstanceMethod(Class _Nullable cls, SEL _Nullable sel);
 
-/// Check whether the host bundle is WeChat (supports 8.0.79+ / 8.0.81).
+/// Check whether the host bundle is WeChat (supports cloned/re-signed bundle IDs, excludes .appex).
+BOOL MFIsSupportedWeChatBundle(NSDictionary * _Nullable infoDictionary,
+                               NSString * _Nullable bundlePath,
+                               BOOL hasWeChatClasses);
+
+/// Convenience wrapper checking NSBundle.mainBundle + runtime WeChat classes.
 BOOL MFIsSupportedWeChatHost(NSDictionary * _Nullable infoDictionary);
+
+/// Persistent master toggle (defaults to YES).
+BOOL MFIsForwardEnabled(void);
+void MFSetForwardEnabled(BOOL enabled);
 
 /// Append a concise diagnostic line (capped automatically to prevent unbounded growth).
 void MFDiagnosticLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
+/// Read full diagnostic report for sharing/debugging from the settings page.
+NSString *MFReadDiagnosticReport(void);
 
 NS_ASSUME_NONNULL_END

@@ -6,11 +6,17 @@
 #import <objc/message.h>
 
 static NSString * const kMFForwardMenuTitle = @"转发";
-static NSString * const kMFTagForwardAction = @"local.momentsforward.action";
+static const NSInteger kMFForwardButtonTag = 9808101;
+static const NSInteger kMFForwardDividerTag = 9808102;
+static const void *kMFOperateBarDataItemKey = &kMFOperateBarDataItemKey;
+static const void *kMFOperateBarExpandedKey = &kMFOperateBarExpandedKey;
+static const void *kMFActionSheetForwardIndexKey = &kMFActionSheetForwardIndexKey;
 
 static __weak id gMFCurrentDataItem = nil;
 static __weak UIViewController *gMFCurrentMomentsVC = nil;
 static BOOL gMFHooksInstalled = NO;
+static int gMFInstalledHookCount = 0;
+static NSString *gMFLastMenuHit = @"尚未在朋友圈触发菜单";
 static BOOL gMFPresentingCompose = NO;
 static BOOL gMFInjectingMenuItem = NO;
 
@@ -83,6 +89,8 @@ static id MFExtractDataItemFromObject(id obj) {
     if (MFIsWCDataItem(obj)) return obj;
 
     NSArray<NSString *> *candidateSelectors = @[
+        @"m_item",
+        @"item",
         @"dataItem",
         @"m_dataItem",
         @"wcDataItem",
@@ -94,8 +102,7 @@ static id MFExtractDataItemFromObject(id obj) {
         id val = MFSafeValue(obj, sel);
         if (MFIsWCDataItem(val)) return val;
     }
-    // Check common ivars safely if selectors are not exposed.
-    NSArray<NSString *> *candidateIvars = @[@"m_dataItem", @"_dataItem", @"_m_dataItem", @"dataItem"];
+    NSArray<NSString *> *candidateIvars = @[@"m_item", @"_m_item", @"_item", @"m_dataItem", @"_dataItem", @"_m_dataItem", @"dataItem"];
     Class cls = object_getClass(obj);
     for (NSString *ivarName in candidateIvars) {
         Ivar ivar = class_getInstanceVariable(cls, ivarName.UTF8String);
@@ -160,6 +167,16 @@ static void MFShowBriefNotice(NSString *message) {
             [alert dismissViewControllerAnimated:YES completion:nil];
         });
     });
+}
+
+NSString *MFCurrentHookStatusSummary(void) {
+    if (!MFIsForwardEnabled()) {
+        return @"已关闭";
+    }
+    if (!gMFHooksInstalled) {
+        return @"等待微信加载朋友圈组件";
+    }
+    return [NSString stringWithFormat:@"已启用（%d 项挂钩）· %@", gMFInstalledHookCount, gMFLastMenuHit];
 }
 
 #pragma mark - Native Media Loading & Compose Construction
@@ -230,7 +247,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
 
     UIViewController *vc = nil;
 
-    // 1. Images / Live Photo compose
     if (preparedImages.count > 0) {
         NSArray<NSString *> *inits = @[@"initWithImages:", @"initWithImageArray:"];
         for (NSString *selName in inits) {
@@ -246,7 +262,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    // 2. Video compose
     if (!vc && preparedVideoPath.length > 0) {
         SEL sightSel = NSSelectorFromString(@"initWithSightDraft:");
         SEL videoSel = NSSelectorFromString(@"initWithVideoPath:");
@@ -273,7 +288,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    // 3. Link / Article / Music / Mini Program / existing WCDataItem compose
     if (!vc && payload.rawDataItem &&
         (payload.kind == MFContentKindWebLink ||
          payload.kind == MFContentKindMusic ||
@@ -289,7 +303,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    // 4. Plain text or generic fallback
     if (!vc) {
         @try {
             vc = [[commitCls alloc] init];
@@ -298,14 +311,12 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    // Pre-fill caption text inside native editor.
     if (payload.caption.length > 0) {
         MFSafeSetValue(vc, @"setDefaultText:", payload.caption);
         MFSafeSetValue(vc, @"setContentDesc:", payload.caption);
         MFSafeSetValue(vc, @"setText:", payload.caption);
     }
 
-    // Attach media/content fallback setters if init didn't take them.
     if (preparedImages.count > 0) {
         MFSafeSetValue(vc, @"setImages:", preparedImages);
     }
@@ -355,7 +366,7 @@ static void MFPresentNativeCompose(UIViewController *composeVC) {
 }
 
 BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
-    if (gMFPresentingCompose) return NO;
+    if (!MFIsForwardEnabled() || gMFPresentingCompose) return NO;
     id target = dataItem ?: gMFCurrentDataItem;
     MFForwardPayload *payload = MFExtractPayload(target);
     if (!payload || !payload.hasForwardableContent) {
@@ -421,6 +432,192 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
     return YES;
 }
 
+#pragma mark - Native Operate Pill Injection ([ ♡ 赞 | 💬 评论 ] -> [ ♡ 赞 | 💬 评论 | ↪ 转发 ])
+
+static NSString *MFButtonDisplayText(UIView *view) {
+    if ([view isKindOfClass:UIButton.class]) {
+        UIButton *btn = (UIButton *)view;
+        NSString *t = btn.currentTitle ?: btn.titleLabel.text;
+        if (t.length > 0) return [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:UILabel.class]) {
+            NSString *t = ((UILabel *)sub).text;
+            if (t.length > 0) return [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
+    }
+    return @"";
+}
+
+static void MFCollectOperateButtons(UIView *root, UIButton **likeBtnOut, UIButton **commentBtnOut) {
+    if (!root || root.hidden || root.alpha < 0.01) return;
+    if ([root isKindOfClass:UIButton.class]) {
+        NSString *title = MFButtonDisplayText(root);
+        if ([title isEqualToString:@"赞"] || [title isEqualToString:@"取消"] || [title isEqualToString:@"Like"]) {
+            *likeBtnOut = (UIButton *)root;
+        } else if ([title isEqualToString:@"评论"] || [title isEqualToString:@"Comment"]) {
+            *commentBtnOut = (UIButton *)root;
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        MFCollectOperateButtons(sub, likeBtnOut, commentBtnOut);
+    }
+}
+
+static UIButton *MFBuildForwardOperateButton(UIButton *referenceBtn) {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.tag = kMFForwardButtonTag;
+    UIFont *font = referenceBtn.titleLabel.font ?: [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    UIColor *color = [referenceBtn titleColorForState:UIControlStateNormal] ?: UIColor.whiteColor;
+    btn.titleLabel.font = font;
+    [btn setTitle:[NSString stringWithFormat:@" %@", kMFForwardMenuTitle] forState:UIControlStateNormal];
+    [btn setTitleColor:color forState:UIControlStateNormal];
+    [btn setTitleColor:[color colorWithAlphaComponent:0.65] forState:UIControlStateHighlighted];
+
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
+    UIImage *icon = [UIImage systemImageNamed:@"arrowshape.turn.up.right" withConfiguration:symCfg];
+    if (icon) {
+        [btn setImage:[icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
+        btn.tintColor = color;
+    }
+    return btn;
+}
+
+static void MFDismissOperateBar(UIView *bar) {
+    if (!bar) return;
+    SEL hideSel = NSSelectorFromString(@"hide");
+    if (MFIsConcreteInstanceMethod(object_getClass(bar), hideSel)) {
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(bar, hideSel);
+            return;
+        } @catch (__unused NSException *e) {}
+    }
+    bar.hidden = YES;
+}
+
+static void MFOnOperateBarForwardTap(UIButton *sender) {
+    UIView *bar = sender.superview;
+    while (bar && !objc_getAssociatedObject(bar, kMFOperateBarExpandedKey) && bar.superview) {
+        bar = bar.superview;
+    }
+    id item = objc_getAssociatedObject(sender, kMFOperateBarDataItemKey) ?:
+              MFExtractDataItemFromObject(bar) ?:
+              gMFCurrentDataItem;
+    MFDismissOperateBar(bar);
+    MFOpenNativeComposeForDataItem(item);
+}
+
+static void MFInjectIntoOperatePillView(UIView *pillView, id _Nullable explicitDataItem) {
+    if (!MFIsForwardEnabled() || !pillView || pillView.bounds.size.width < 60) return;
+
+    UIButton *likeBtn = nil;
+    UIButton *commentBtn = nil;
+    MFCollectOperateButtons(pillView, &likeBtn, &commentBtn);
+    if (!likeBtn || !commentBtn) return;
+
+    id item = explicitDataItem ?: MFExtractDataItemFromObject(pillView) ?: gMFCurrentDataItem;
+    if (item) {
+        MFRecordActiveContext(pillView, item);
+    }
+
+    UIView *btnParent = commentBtn.superview;
+    if (!btnParent) return;
+
+    UIButton *existing = [btnParent viewWithTag:kMFForwardButtonTag];
+    if (existing) {
+        objc_setAssociatedObject(existing, kMFOperateBarDataItemKey, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+
+    UIButton *forwardBtn = MFBuildForwardOperateButton(commentBtn);
+    objc_setAssociatedObject(forwardBtn, kMFOperateBarDataItemKey, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [forwardBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+        MFOnOperateBarForwardTap((UIButton *)action.sender);
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    CGFloat btnW = MAX(commentBtn.bounds.size.width, 74.0);
+    CGFloat btnH = MAX(commentBtn.bounds.size.height, pillView.bounds.size.height);
+
+    // Expand outer pill leftward so right edge remains anchored next to the •• button.
+    BOOL alreadyExpanded = [objc_getAssociatedObject(pillView, kMFOperateBarExpandedKey) boolValue];
+    if (!alreadyExpanded) {
+        CGFloat oldOuterW = pillView.frame.size.width;
+        CGRect f = pillView.frame;
+        CGFloat newX = MAX(12.0, f.origin.x - btnW);
+        CGFloat actualGrow = (f.origin.x - newX) > 10.0 ? (f.origin.x - newX) : btnW;
+        f.origin.x = MAX(12.0, f.origin.x - actualGrow);
+        f.size.width += actualGrow;
+        pillView.frame = f;
+
+        // Grow any full-width visual-effect / background container subviews proportionally.
+        for (UIView *sub in pillView.subviews) {
+            if (fabs(sub.frame.size.width - oldOuterW) < 4.0) {
+                CGRect sf = sub.frame;
+                sf.size.width += actualGrow;
+                sub.frame = sf;
+            }
+        }
+        if (btnParent != pillView && fabs(btnParent.frame.size.width - oldOuterW) < 4.0) {
+            CGRect pf = btnParent.frame;
+            pf.size.width += actualGrow;
+            btnParent.frame = pf;
+        }
+        objc_setAssociatedObject(pillView, kMFOperateBarExpandedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    if ([btnParent isKindOfClass:UIStackView.class]) {
+        UIStackView *stack = (UIStackView *)btnParent;
+        [stack addArrangedSubview:forwardBtn];
+    } else {
+        UIView *divider = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetMaxX(commentBtn.frame),
+                                                                   commentBtn.frame.origin.y + btnH * 0.25,
+                                                                   0.5,
+                                                                   btnH * 0.5)];
+        divider.tag = kMFForwardDividerTag;
+        divider.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22];
+        [btnParent addSubview:divider];
+
+        forwardBtn.frame = CGRectMake(CGRectGetMaxX(commentBtn.frame),
+                                      commentBtn.frame.origin.y,
+                                      btnW,
+                                      btnH);
+        [btnParent addSubview:forwardBtn];
+    }
+
+    gMFLastMenuHit = [NSString stringWithFormat:@"已命中原生操作栏(%@)", NSStringFromClass(pillView.class)];
+    MFDiagnosticLog(@"Injected forward button into operate pill: %@", NSStringFromClass(pillView.class));
+}
+
+static void MFScanWindowForOperatePill(id _Nullable explicitDataItem) {
+    if (!MFIsForwardEnabled()) return;
+    UIWindow *win = MFKeyWindow();
+    if (!win) return;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
+    while (queue.count > 0) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (v.hidden || v.alpha < 0.01) continue;
+        NSString *clsName = NSStringFromClass(v.class);
+        if ([clsName containsString:@"OperateFloat"] || [clsName containsString:@"OperateMenu"] || [clsName containsString:@"OperateBar"]) {
+            MFInjectIntoOperatePillView(v, explicitDataItem);
+            return;
+        }
+        // Fallback: detect any compact pill container holding both 赞/取消 and 评论 buttons.
+        if (v.bounds.size.height >= 28.0 && v.bounds.size.height <= 64.0 &&
+            v.bounds.size.width >= 100.0 && v.bounds.size.width <= 320.0) {
+            UIButton *l = nil, *c = nil;
+            MFCollectOperateButtons(v, &l, &c);
+            if (l && c) {
+                MFInjectIntoOperatePillView(v, explicitDataItem);
+                return;
+            }
+        }
+        for (UIView *sub in v.subviews) {
+            [queue addObject:sub];
+        }
+    }
+}
+
 #pragma mark - Defensive Swizzling Helpers
 
 static BOOL MFSwizzleInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
@@ -435,7 +632,7 @@ static BOOL MFSwizzleInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *origOut
     return YES;
 }
 
-#pragma mark - Context Tracking Hooks
+#pragma mark - Context Tracking & Operate Pill Hooks
 
 static void (*gOrigCellSetDataItem)(id, SEL, id) = NULL;
 static void MFHook_CellSetDataItem(id self, SEL cmd, id dataItem) {
@@ -448,6 +645,33 @@ static void MFHook_OnOperate(id self, SEL cmd, id sender) {
     id item = MFExtractDataItemFromObject(sender) ?: MFExtractDataItemFromObject(self);
     MFRecordActiveContext(self, item);
     if (gOrigOnOperate) gOrigOnOperate(self, cmd, sender);
+    if (MFIsForwardEnabled()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MFScanWindowForOperatePill(item);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MFScanWindowForOperatePill(item);
+        });
+    }
+}
+
+static void (*gOrigOperateShowWithItem)(id, SEL, id, CGPoint) = NULL;
+static void MFHook_OperateShowWithItem(id self, SEL cmd, id itemData, CGPoint tipPoint) {
+    if (gOrigOperateShowWithItem) gOrigOperateShowWithItem(self, cmd, itemData, tipPoint);
+    if ([self isKindOfClass:UIView.class]) {
+        MFRecordActiveContext(self, itemData);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MFInjectIntoOperatePillView((UIView *)self, itemData);
+        });
+    }
+}
+
+static void (*gOrigOperateLayoutSubviews)(id, SEL) = NULL;
+static void MFHook_OperateLayoutSubviews(id self, SEL cmd) {
+    if (gOrigOperateLayoutSubviews) gOrigOperateLayoutSubviews(self, cmd);
+    if ([self isKindOfClass:UIView.class]) {
+        MFInjectIntoOperatePillView((UIView *)self, nil);
+    }
 }
 
 static void (*gOrigDetailViewDidAppear)(id, SEL, BOOL) = NULL;
@@ -457,11 +681,11 @@ static void MFHook_DetailViewDidAppear(id self, SEL cmd, BOOL animated) {
     MFRecordActiveContext(self, item);
 }
 
-#pragma mark - Native Menu Hooks
+#pragma mark - Long-Press Native Menu Hooks (MMMenuController / UIMenuController / WCActionSheet)
 
 static void (*gOrigMenuSetItems)(id, SEL, NSArray *) = NULL;
 static void MFHook_MenuSetItems(id self, SEL cmd, NSArray *items) {
-    if (gMFInjectingMenuItem || !gOrigMenuSetItems) {
+    if (!MFIsForwardEnabled() || gMFInjectingMenuItem || !gOrigMenuSetItems) {
         if (gOrigMenuSetItems) gOrigMenuSetItems(self, cmd, items);
         return;
     }
@@ -489,6 +713,7 @@ static void MFHook_MenuSetItems(id self, SEL cmd, NSArray *items) {
                         NSMutableArray *updated = [items mutableCopy];
                         [updated addObject:forwardItem];
                         gOrigMenuSetItems(self, cmd, updated);
+                        gMFLastMenuHit = @"已命中长按菜单";
                         MFDiagnosticLog(@"Injected native menu item into %@", NSStringFromClass(object_getClass(self)));
                         gMFInjectingMenuItem = NO;
                         return;
@@ -503,19 +728,16 @@ static void MFHook_MenuSetItems(id self, SEL cmd, NSArray *items) {
     gOrigMenuSetItems(self, cmd, items);
 }
 
-// Responder action for UIMenuItem / MMMenuItem
 static void MFOnForwardMenuAction(id self, SEL cmd, id sender) {
     id item = MFExtractDataItemFromObject(self) ?: gMFCurrentDataItem;
     MFOpenNativeComposeForDataItem(item);
 }
 
-// WCActionSheet injection hook (only when Moments context is active and menu contains typical Moments actions)
-static const void *kMFActionSheetForwardIndexKey = &kMFActionSheetForwardIndexKey;
 static void (*gOrigWCActionSheetShow)(id, SEL, id) = NULL;
 static void (*gOrigWCActionSheetClicked)(id, SEL, NSInteger) = NULL;
 
 static BOOL MFIsMomentsActionSheet(id sheet) {
-    if (!sheet) return NO;
+    if (!MFIsForwardEnabled() || !sheet) return NO;
     UIViewController *top = MFTopViewController(nil);
     if (!MFIsMomentsViewController(top) && !(gMFCurrentMomentsVC && gMFCurrentMomentsVC.view.window != nil)) {
         return NO;
@@ -532,7 +754,7 @@ static BOOL MFIsMomentsActionSheet(id sheet) {
                 t = ((id (*)(id, SEL, NSInteger))objc_msgSend)(sheet, titleAtIdx, i);
             } @catch (__unused NSException *e) {}
             if (![t isKindOfClass:NSString.class]) continue;
-            if ([t isEqualToString:kMFForwardMenuTitle]) return NO; // already injected
+            if ([t isEqualToString:kMFForwardMenuTitle]) return NO;
             if ([t isEqualToString:@"收藏"] ||
                 [t isEqualToString:@"复制"] ||
                 [t isEqualToString:@"保存图片"] ||
@@ -553,6 +775,7 @@ static void MFHook_WCActionSheetShow(id self, SEL cmd, id view) {
             @try {
                 NSInteger idx = ((NSInteger (*)(id, SEL, id))objc_msgSend)(self, addBtnSel, kMFForwardMenuTitle);
                 objc_setAssociatedObject(self, kMFActionSheetForwardIndexKey, @(idx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                gMFLastMenuHit = @"已命中底部菜单";
                 MFDiagnosticLog(@"Injected WCActionSheet button '%@' at index %ld", kMFForwardMenuTitle, (long)idx);
             } @catch (__unused NSException *e) {}
         }
@@ -569,19 +792,141 @@ static void MFHook_WCActionSheetClicked(id self, SEL cmd, NSInteger index) {
     if (gOrigWCActionSheetClicked) gOrigWCActionSheetClicked(self, cmd, index);
 }
 
+#pragma mark - WeChat Plugin Manager Settings Page (MFSettingsViewController)
+
+static UIColor *MFWeChatColor(NSString *name, UIColor *fallback) {
+    id color = MFSafeValue(NSClassFromString(@"WCColor"), name);
+    return [color isKindOfClass:UIColor.class] ? (UIColor *)color : fallback;
+}
+
+@interface MFSettingsViewController : UITableViewController
+@end
+
+@implementation MFSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)applyTheme {
+    self.tableView.backgroundColor = MFWeChatColor(@"backgroundColor", UIColor.systemGroupedBackgroundColor);
+    self.tableView.separatorColor = MFWeChatColor(@"seperatorColor", UIColor.separatorColor);
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = MF_PLUGIN_NAME_NS;
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 48;
+    [self applyTheme];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTheme];
+    [self.tableView reloadData];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (self.isViewLoaded && [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        [self applyTheme];
+        [self.tableView reloadData];
+    }
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 1 : 3;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"开启后，在朋友圈点“••”展开的点赞/评论菜单，或长按图文/菜单中会出现“转发”按钮，点击后跳转到原生发朋友圈编辑页。";
+    }
+    return @"仅用于微信 8.0.81 朋友圈转发；如真机上未出现按钮，可点上方导出诊断日志排查。";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    cell.backgroundColor = MFWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
+    cell.textLabel.textColor = MFWeChatColor(@"labelColor", UIColor.labelColor);
+    cell.detailTextLabel.textColor = MFWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
+    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    cell.textLabel.numberOfLines = 0;
+    cell.detailTextLabel.numberOfLines = 0;
+
+    if (indexPath.section == 0) {
+        cell.textLabel.text = @"启用朋友圈转发";
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = MFIsForwardEnabled();
+        [sw addTarget:self action:@selector(onToggle:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (indexPath.row == 0) {
+        cell.textLabel.text = @"运行状态";
+        cell.detailTextLabel.text = MFCurrentHookStatusSummary();
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (indexPath.row == 1) {
+        cell.textLabel.text = @"导出诊断日志";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        cell.textLabel.text = @"版本";
+        cell.detailTextLabel.text = MF_PLUGIN_VERSION_NS;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (void)onToggle:(UISwitch *)sender {
+    MFSetForwardEnabled(sender.on);
+    [self.tableView reloadData];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        NSString *report = MFReadDiagnosticReport();
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"MomentsForward-diagnostics.txt"];
+        [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+                                                                            applicationActivities:nil];
+        share.popoverPresentationController.sourceView = tableView;
+        share.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
+        [self presentViewController:share animated:YES completion:nil];
+    }
+}
+
+@end
+
 #pragma mark - Install Entry Point
 
 void MFInstallMomentsForwardHooks(void) {
     if (gMFHooksInstalled) return;
     int installedCount = 0;
 
-    // 1. Register responder action on UIResponder so menu items can invoke it cleanly.
     SEL actionSel = @selector(mf_onForwardMenuTap:);
     if (!class_getInstanceMethod(UIResponder.class, actionSel)) {
         class_addMethod(UIResponder.class, actionSel, (IMP)MFOnForwardMenuAction, "v@:@");
     }
 
-    // 2. Context tracking on Moments timeline/detail classes.
+    // 1. Moments Operate Float Pill ([ ♡ 赞 | 💬 评论 ])
+    Class operateCls = NSClassFromString(@"WCOperateFloatView");
+    if (operateCls) {
+        if (MFSwizzleInstanceMethod(operateCls, NSSelectorFromString(@"showWithItemData:tipPoint:"), (IMP)MFHook_OperateShowWithItem, (IMP *)&gOrigOperateShowWithItem)) {
+            installedCount++;
+        }
+        if (MFSwizzleInstanceMethod(operateCls, @selector(layoutSubviews), (IMP)MFHook_OperateLayoutSubviews, (IMP *)&gOrigOperateLayoutSubviews)) {
+            installedCount++;
+        }
+    }
+
+    // 2. Context tracking on Moments cells & timeline controller
     NSArray<NSString *> *cellClasses = @[
         @"WCTimeLineCellView",
         @"WCContentItemBaseView",
@@ -607,7 +952,7 @@ void MFInstallMomentsForwardHooks(void) {
         }
     }
 
-    // 3. Native MMMenuController / UIMenuController injection.
+    // 3. Long-press native menus
     NSArray<NSString *> *menuClasses = @[@"MMMenuController", @"UIMenuController"];
     for (NSString *name in menuClasses) {
         Class cls = NSClassFromString(name);
@@ -617,7 +962,6 @@ void MFInstallMomentsForwardHooks(void) {
         }
     }
 
-    // 4. Native WCActionSheet injection.
     Class sheetCls = NSClassFromString(@"WCActionSheet");
     if (sheetCls) {
         if (MFSwizzleInstanceMethod(sheetCls, NSSelectorFromString(@"showInView:"), (IMP)MFHook_WCActionSheetShow, (IMP *)&gOrigWCActionSheetShow)) {
@@ -630,7 +974,11 @@ void MFInstallMomentsForwardHooks(void) {
 
     if (installedCount > 0) {
         gMFHooksInstalled = YES;
-        MFDiagnosticLog(@"MomentsForward %s installed %d hook(s) for WeChat %s",
-                        MF_PLUGIN_VERSION, installedCount, MF_TARGET_WECHAT);
+        gMFInstalledHookCount = installedCount;
+        MFDiagnosticLog(@"MomentsForward %s installed %d hook(s) for WeChat %s (operateCls=%@)",
+                        MF_PLUGIN_VERSION,
+                        installedCount,
+                        MF_TARGET_WECHAT,
+                        operateCls ? @"YES" : @"NO");
     }
 }

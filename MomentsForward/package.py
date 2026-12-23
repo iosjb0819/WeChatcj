@@ -3,7 +3,7 @@ import io, tarfile, hashlib, json, zipfile
 
 root = Path(__file__).resolve().parent
 out = root / 'dist'
-version = '0.1.0-test'
+version = '0.1.1-test'
 
 def tgz(entries):
     buf = io.BytesIO()
@@ -21,7 +21,7 @@ control = f'''Package: local.momentsforward
 Name: 朋友圈转发
 Version: {version}
 Architecture: iphoneos-arm64
-Description: Standalone native Moments forwarding tweak for WeChat 8.0.81. Adds forward button to native menu and opens native compose editor pre-filled with original content.
+Description: Standalone native Moments forwarding tweak for WeChat 8.0.81 with WCPluginsMgr entry and native operate-bar forward button.
 Maintainer: Local Build
 Section: Tweaks
 '''.encode()

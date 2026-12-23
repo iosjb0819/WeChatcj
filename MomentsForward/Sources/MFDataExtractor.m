@@ -1,8 +1,11 @@
 #import "MFDataExtractor.h"
+#import "MFVersion.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <stdarg.h>
 #include <string.h>
+
+static NSString * const kMFEnabledDefaultsKey = @"local.momentsforward.enabled";
 
 @implementation MFMediaAsset
 @end
@@ -57,7 +60,6 @@ BOOL MFIsConcreteInstanceMethod(Class _Nullable cls, SEL _Nullable sel) {
     IMP imp = method_getImplementation(m);
     if (!imp) return NO;
 #if defined(__arm64__) || defined(__x86_64__)
-    // Filter out abstract/forwarding stubs that match objc_msgForward.
     if (imp == _objc_msgForward) return NO;
 #endif
     return YES;
@@ -187,14 +189,12 @@ static MFMediaAsset *MFExtractMediaAsset(id mediaItem) {
     }
     asset.thumbURL = thumbURL;
 
-    // Detect local cached paths when exposed by WeChat WCUrl / WCMediaItem.
     asset.localImagePath = MFFirstNonEmptyString(mediaItem, @[@"pathForImage", @"pathForData", @"tmpPathForImage", @"localPath"]);
     asset.localVideoPath = MFFirstNonEmptyString(mediaItem, @[@"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath", @"livePhotoVideoPath"]);
 
     NSInteger mType = MFSafeInteger(mediaItem, @"type", 0);
     asset.mediaType = mType;
 
-    // Detect Live Photo via explicit flags or paired live photo video URL/object.
     id liveInfo = MFSafeValue(mediaItem, @"livePhotoInfo") ?: MFSafeValue(mediaItem, @"livePhoto");
     NSString *liveVideoURL = MFFirstNonEmptyString(mediaItem, @[@"livePhotoVideoUrl", @"liveVideoUrl", @"livePhotoDataUrl"]);
     if (!liveVideoURL && liveInfo) {
@@ -206,7 +206,6 @@ static MFMediaAsset *MFExtractMediaAsset(id mediaItem) {
                     (liveVideoURL.length > 0);
     asset.isLivePhoto = liveFlag;
 
-    // WeChat Moments media type constants: 2 = Image, 6 = Sight/Video, 4 = Video/Music.
     BOOL videoFlag = (mType == 6) ||
                      MFSafeBool(mediaItem, @"isVideo", NO) ||
                      (asset.localVideoPath.length > 0 && !liveFlag);
@@ -231,16 +230,12 @@ MFContentKind MFClassifyContentType(NSInteger rawType,
                                     NSString * _Nullable webURL,
                                     NSString * _Nullable miniProgramUsername,
                                     NSString * _Nullable caption) {
-    // Mini Program check first (often wraps a web URL too).
     if (miniProgramUsername.length > 0 || rawType == 36 || rawType == 44) {
         return MFContentKindMiniProgram;
     }
-    // Live Photo check before plain images/video.
     for (MFMediaAsset *asset in assets) {
         if (asset.isLivePhoto) return MFContentKindLivePhoto;
     }
-    // Common WeChat WCContentItem types:
-    // 1 = Image(s), 2 = Text, 3 = WebLink/Article, 4/5 = Music, 15 = Sight/ShortVideo, 28 = Channels/Finder
     if (rawType == 4 || rawType == 5 || rawType == 42) {
         return MFContentKindMusic;
     }
@@ -285,7 +280,6 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
     payload.desc = MFFirstNonEmptyString(contentObj, @[@"desc", @"linkDesc", @"summary"]);
     payload.webURL = MFFirstNonEmptyString(contentObj, @[@"contentUrl", @"url", @"linkUrl"]);
 
-    // Extract app / mini-program info when present.
     id appInfo = MFSafeValue(dataItem, @"appInfo") ?: MFSafeValue(contentObj, @"appInfo");
     if (appInfo) {
         payload.appID = MFFirstNonEmptyString(appInfo, @[@"appID", @"appId"]);
@@ -300,7 +294,6 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
         payload.miniProgramUsername = MFFirstNonEmptyString(contentObj, @[@"weappUserName", @"miniProgramUsername"]);
     }
 
-    // Extract media list.
     id rawMediaList = MFSafeValue(contentObj, @"mediaList");
     NSMutableArray<MFMediaAsset *> *assets = [NSMutableArray array];
     if ([rawMediaList isKindOfClass:NSArray.class]) {
@@ -312,7 +305,6 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
     }
     payload.mediaAssets = [assets copy];
 
-    // If web link has no explicit thumb, fall back to first media thumb.
     if (!payload.thumbURL && payload.mediaAssets.count > 0) {
         payload.thumbURL = payload.mediaAssets.firstObject.thumbURL ?: payload.mediaAssets.firstObject.imageURL;
     }
@@ -325,11 +317,50 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
     return payload;
 }
 
-BOOL MFIsSupportedWeChatHost(NSDictionary * _Nullable infoDictionary) {
+BOOL MFIsSupportedWeChatBundle(NSDictionary * _Nullable infoDictionary,
+                               NSString * _Nullable bundlePath,
+                               BOOL hasWeChatClasses) {
+    if ([bundlePath.pathExtension isEqualToString:@"appex"]) return NO;
+    if (hasWeChatClasses) return YES;
     if (![infoDictionary isKindOfClass:NSDictionary.class]) return NO;
+    NSString *executable = infoDictionary[@"CFBundleExecutable"];
+    if ([executable isKindOfClass:NSString.class] && [executable isEqualToString:@"WeChat"]) {
+        return YES;
+    }
     NSString *bundleID = infoDictionary[@"CFBundleIdentifier"];
-    if (![bundleID isKindOfClass:NSString.class]) return NO;
-    return [bundleID isEqualToString:@"com.tencent.xin"];
+    if ([bundleID isKindOfClass:NSString.class] && [bundleID isEqualToString:@"com.tencent.xin"]) {
+        return YES;
+    }
+    return NO;
+}
+
+BOOL MFIsSupportedWeChatHost(NSDictionary * _Nullable infoDictionary) {
+    BOOL hasWeChatClasses = (NSClassFromString(@"WCTimeLineViewController") != nil) ||
+                            (NSClassFromString(@"CommonMessageCellView") != nil &&
+                             NSClassFromString(@"BaseMsgContentViewController") != nil);
+    return MFIsSupportedWeChatBundle(infoDictionary, NSBundle.mainBundle.bundlePath, hasWeChatClasses);
+}
+
+BOOL MFIsForwardEnabled(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults objectForKey:kMFEnabledDefaultsKey] == nil) {
+        return YES;
+    }
+    return [defaults boolForKey:kMFEnabledDefaultsKey];
+}
+
+void MFSetForwardEnabled(BOOL enabled) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setBool:enabled forKey:kMFEnabledDefaultsKey];
+    [defaults synchronize];
+    MFDiagnosticLog(@"Forward enabled set to %d", enabled ? 1 : 0);
+}
+
+static NSString *MFDiagnosticLogPath(void) {
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *cacheDir = paths.firstObject;
+    if (cacheDir.length == 0) return nil;
+    return [cacheDir stringByAppendingPathComponent:@"MomentsForward.log"];
 }
 
 void MFDiagnosticLog(NSString *format, ...) {
@@ -347,10 +378,8 @@ void MFDiagnosticLog(NSString *format, ...) {
 
     dispatch_async(logQueue, ^{
         @autoreleasepool {
-            NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-            NSString *cacheDir = paths.firstObject;
-            if (cacheDir.length == 0) return;
-            NSString *logPath = [cacheDir stringByAppendingPathComponent:@"MomentsForward.log"];
+            NSString *logPath = MFDiagnosticLogPath();
+            if (logPath.length == 0) return;
             NSFileManager *fm = NSFileManager.defaultManager;
             if ([fm fileExistsAtPath:logPath]) {
                 NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:nil];
@@ -376,4 +405,27 @@ void MFDiagnosticLog(NSString *format, ...) {
             }
         }
     });
+}
+
+NSString *MFReadDiagnosticReport(void) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    NSString *hostVer = info[@"CFBundleShortVersionString"] ?: @"unknown";
+    NSString *bundleID = info[@"CFBundleIdentifier"] ?: @"unknown";
+    NSMutableString *report = [NSMutableString stringWithFormat:
+                               @"MomentsForward %@\nOS: %@\nWeChat: %@ (%@)\nEnabled: %@\n\n",
+                               MF_PLUGIN_VERSION_NS,
+                               NSProcessInfo.processInfo.operatingSystemVersionString,
+                               hostVer,
+                               bundleID,
+                               MFIsForwardEnabled() ? @"YES" : @"NO"];
+    NSString *logPath = MFDiagnosticLogPath();
+    if (logPath.length > 0) {
+        NSString *log = [NSString stringWithContentsOfFile:logPath encoding:NSUTF8StringEncoding error:nil];
+        if (log.length > 0) {
+            [report appendString:log];
+        } else {
+            [report appendString:@"(暂无运行日志)\n"];
+        }
+    }
+    return report;
 }
