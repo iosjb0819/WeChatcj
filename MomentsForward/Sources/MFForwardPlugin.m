@@ -12,7 +12,6 @@ static const NSInteger kMFForwardButtonTag = 9808101;
 static const NSInteger kMFForwardDividerTag = 9808102;
 static const void *kMFOperateBarDataItemKey = &kMFOperateBarDataItemKey;
 static const void *kMFOperateBarExpandedKey = &kMFOperateBarExpandedKey;
-static const void *kMFActionSheetForwardIndexKey = &kMFActionSheetForwardIndexKey;
 
 static __weak id gMFCurrentDataItem = nil;
 static __weak UIViewController *gMFCurrentMomentsVC = nil;
@@ -902,66 +901,7 @@ static void MFHook_DetailViewDidAppear(id self, SEL cmd, BOOL animated) {
     MFRecordActiveContext(self, item);
 }
 
-#pragma mark - Moments Action Sheet Hook (WCActionSheet only; never touches chat MMMenuController/UIMenuController)
 
-static void (*gOrigWCActionSheetShow)(id, SEL, id) = NULL;
-static void (*gOrigWCActionSheetClicked)(id, SEL, NSInteger) = NULL;
-
-static BOOL MFIsMomentsActionSheet(id sheet) {
-    if (!MFIsForwardEnabled() || !sheet) return NO;
-    UIViewController *top = MFTopViewController(nil);
-    if (!MFIsMomentsViewController(top) && !(gMFCurrentMomentsVC && gMFCurrentMomentsVC.view.window != nil)) {
-        return NO;
-    }
-    if (!gMFCurrentDataItem) return NO;
-    NSInteger count = MFSafeInteger(sheet, @"numberOfButtons", 0);
-    if (count <= 0) return NO;
-    BOOL looksLikeMomentsMenu = NO;
-    SEL titleAtIdx = NSSelectorFromString(@"buttonTitleAtIndex:");
-    if (MFIsConcreteInstanceMethod(object_getClass(sheet), titleAtIdx)) {
-        for (NSInteger i = 0; i < count; i++) {
-            NSString *t = nil;
-            @try {
-                t = ((id (*)(id, SEL, NSInteger))objc_msgSend)(sheet, titleAtIdx, i);
-            } @catch (__unused NSException *e) {}
-            if (![t isKindOfClass:NSString.class]) continue;
-            if ([t isEqualToString:kMFForwardMenuTitle]) return NO;
-            if ([t isEqualToString:@"收藏"] ||
-                [t isEqualToString:@"复制"] ||
-                [t isEqualToString:@"保存图片"] ||
-                [t isEqualToString:@"保存视频"] ||
-                [t isEqualToString:@"发送给朋友"] ||
-                [t isEqualToString:@"投诉"]) {
-                looksLikeMomentsMenu = YES;
-            }
-        }
-    }
-    return looksLikeMomentsMenu;
-}
-
-static void MFHook_WCActionSheetShow(id self, SEL cmd, id view) {
-    if (MFIsMomentsActionSheet(self)) {
-        SEL addBtnSel = NSSelectorFromString(@"addButtonWithTitle:");
-        if (MFIsConcreteInstanceMethod(object_getClass(self), addBtnSel)) {
-            @try {
-                NSInteger idx = ((NSInteger (*)(id, SEL, id))objc_msgSend)(self, addBtnSel, kMFForwardMenuTitle);
-                objc_setAssociatedObject(self, kMFActionSheetForwardIndexKey, @(idx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                gMFLastMenuHit = @"已命中底部菜单";
-                MFDiagnosticLog(@"Injected WCActionSheet button '%@' at index %ld", kMFForwardMenuTitle, (long)idx);
-            } @catch (__unused NSException *e) {}
-        }
-    }
-    if (gOrigWCActionSheetShow) gOrigWCActionSheetShow(self, cmd, view);
-}
-
-static void MFHook_WCActionSheetClicked(id self, SEL cmd, NSInteger index) {
-    NSNumber *forwardIdx = objc_getAssociatedObject(self, kMFActionSheetForwardIndexKey);
-    if (forwardIdx && forwardIdx.integerValue == index) {
-        MFOpenNativeComposeForDataItem(gMFCurrentDataItem);
-        return;
-    }
-    if (gOrigWCActionSheetClicked) gOrigWCActionSheetClicked(self, cmd, index);
-}
 
 #pragma mark - WeChat Plugin Manager Settings Page (MFSettingsViewController)
 
@@ -1017,7 +957,7 @@ static UIColor *MFWeChatColor(NSString *name, UIColor *fallback) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"开启后，在朋友圈点“••”展开的点赞/评论菜单，或长按图文/菜单中会出现“转发”按钮，点击后跳转到原生发朋友圈编辑页。";
+        return @"开启后，仅在朋友圈点“••”展开的点赞/评论菜单中显示“转发”按钮，点击后跳转到原生发朋友圈编辑页。";
     }
     return @"仅用于微信 8.0.81 朋友圈转发；如真机上未出现按钮，可点上方导出诊断日志排查。";
 }
@@ -1117,15 +1057,7 @@ void MFInstallMomentsForwardHooks(void) {
         }
     }
 
-    Class sheetCls = NSClassFromString(@"WCActionSheet");
-    if (sheetCls) {
-        if (MFSwizzleInstanceMethod(sheetCls, NSSelectorFromString(@"showInView:"), (IMP)MFHook_WCActionSheetShow, (IMP *)&gOrigWCActionSheetShow)) {
-            installedCount++;
-        }
-        if (MFSwizzleInstanceMethod(sheetCls, NSSelectorFromString(@"dismissWithClickedButtonIndex:animated:"), (IMP)MFHook_WCActionSheetClicked, (IMP *)&gOrigWCActionSheetClicked)) {
-            installedCount++;
-        }
-    }
+
 
     if (installedCount > 0) {
         gMFHooksInstalled = YES;
