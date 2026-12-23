@@ -506,7 +506,27 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    MFDiagnosticLog(@"Created compose VC: %@", NSStringFromClass(vc.class));
+    UIViewController *timelineVC = gMFCurrentMomentsVC;
+    if (!timelineVC || ![NSStringFromClass(timelineVC.class) containsString:@"WCTimeLine"]) {
+        UIViewController *top = MFTopViewController(nil);
+        if (top && [NSStringFromClass(top.class) containsString:@"WCTimeLine"]) {
+            timelineVC = top;
+        } else if (top.navigationController) {
+            for (UIViewController *itemVC in top.navigationController.viewControllers.reverseObjectEnumerator) {
+                if ([NSStringFromClass(itemVC.class) containsString:@"WCTimeLine"]) {
+                    timelineVC = itemVC;
+                    break;
+                }
+            }
+        }
+    }
+    if (timelineVC) {
+        MFSafeSetValue(vc, @"setDelegate:", timelineVC);
+        MFSafeSetValue(vc, @"setForwardDelegate:", timelineVC);
+    }
+    MFDiagnosticLog(@"Created compose VC: %@ (delegate=%@)",
+                    NSStringFromClass(vc.class),
+                    timelineVC ? NSStringFromClass(timelineVC.class) : @"nil");
 
     if (payload.caption.length > 0) {
         MFPrefillCaptionOnComposeVC(vc, payload.caption);
@@ -605,7 +625,13 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
             if (MFValidLocalFileSize(first.localVideoPath) > 1024) {
-                preparedVideoPath = first.localVideoPath;
+                NSString *copyName = [NSString stringWithFormat:@"mf_copy_%@.mp4", NSUUID.UUID.UUIDString];
+                NSString *copyPath = [NSTemporaryDirectory() stringByAppendingPathComponent:copyName];
+                if ([NSFileManager.defaultManager copyItemAtPath:first.localVideoPath toPath:copyPath error:nil]) {
+                    preparedVideoPath = copyPath;
+                } else {
+                    preparedVideoPath = first.localVideoPath;
+                }
             } else if (first.videoURL.length > 0) {
                 preparedVideoPath = MFDownloadToTempFile(first.videoURL, @"mp4");
             }
