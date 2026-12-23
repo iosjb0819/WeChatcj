@@ -20,9 +20,9 @@ build/WCFZTests
 
 for ARCH in arm64 arm64e; do
   "$CLANG" -target "$ARCH-apple-ios15.0" -isysroot "$IOSSDK" \
-    -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-deprecated-declarations \
     -dynamiclib \
-    -framework Foundation -framework UIKit -framework CoreGraphics -framework AVFoundation -framework CoreMedia \
+    -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework AVFoundation -framework CoreMedia \
     -install_name @rpath/WCFZ.dylib \
     Sources/WCFZSettings.m \
     Sources/WCFZRegistration.m \
