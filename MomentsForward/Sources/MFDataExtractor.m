@@ -207,8 +207,7 @@ static MFMediaAsset *MFExtractMediaAsset(id mediaItem) {
     asset.isLivePhoto = liveFlag;
 
     BOOL videoFlag = (mType == 6) ||
-                     MFSafeBool(mediaItem, @"isVideo", NO) ||
-                     (asset.localVideoPath.length > 0 && !liveFlag);
+                     MFSafeBool(mediaItem, @"isVideo", NO);
     if (liveFlag) {
         asset.isVideo = NO;
         asset.imageURL = dataURL;

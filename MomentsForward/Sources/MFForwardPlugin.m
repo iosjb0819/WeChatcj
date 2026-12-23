@@ -4,6 +4,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <string.h>
 
 static NSString * const kMFForwardMenuTitle = @"转发";
 static const NSInteger kMFForwardButtonTag = 9808101;
@@ -236,29 +237,137 @@ static id MFBuildNativeImageObject(UIImage *image, NSString * _Nullable liveVide
     return mmImage;
 }
 
+static Class MFResolveCommitClass(BOOL preferForward) {
+    NSArray<NSString *> *candidates = preferForward
+        ? @[@"WCForwardViewController", @"WCNewCommitViewController", @"WCCommitViewController"]
+        : @[@"WCNewCommitViewController", @"WCCommitViewController", @"WCForwardViewController"];
+    for (NSString *name in candidates) {
+        Class cls = NSClassFromString(name);
+        if (cls) return cls;
+    }
+    int count = objc_getClassList(NULL, 0);
+    if (count > 0) {
+        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+        if (classes) {
+            objc_getClassList(classes, count);
+            NSMutableArray<NSString *> *found = [NSMutableArray array];
+            Class best = Nil;
+            for (int i = 0; i < count; i++) {
+                const char *cname = class_getName(classes[i]);
+                if (!cname) continue;
+                if (strstr(cname, "CommitViewController") != NULL || strstr(cname, "WCForwardViewController") != NULL) {
+                    NSString *s = [NSString stringWithUTF8String:cname];
+                    if (s) [found addObject:s];
+                    if (!best && strstr(cname, "WC") == cname && strstr(cname, "CommitViewController") != NULL) {
+                        best = classes[i];
+                    }
+                }
+            }
+            free(classes);
+            if (found.count > 0) {
+                MFDiagnosticLog(@"Discovered commit classes: %@", [found componentsJoinedByString:@", "]);
+            }
+            if (best) return best;
+        }
+    }
+    return Nil;
+}
+
+static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption) {
+    if (!vc || caption.length == 0) return;
+    MFSafeSetValue(vc, @"setDefaultText:", caption);
+    MFSafeSetValue(vc, @"setContentDesc:", caption);
+    MFSafeSetValue(vc, @"setText:", caption);
+    MFSafeSetValue(vc, @"setForwardText:", caption);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!vc.isViewLoaded) {
+            [vc loadViewIfNeeded];
+        }
+        NSArray<NSString *> *tvNames = @[@"textView", @"m_textView", @"_textView", @"_m_textView"];
+        for (NSString *name in tvNames) {
+            id tv = MFSafeValue(vc, name);
+            if (!tv) {
+                Ivar iv = class_getInstanceVariable(vc.class, name.UTF8String);
+                if (iv) {
+                    const char *enc = ivar_getTypeEncoding(iv);
+                    if (enc && enc[0] == '@') {
+                        @try { tv = object_getIvar(vc, iv); } @catch (__unused NSException *e) {}
+                    }
+                }
+            }
+            if (!tv) continue;
+            if ([tv isKindOfClass:UITextView.class]) {
+                UITextView *textView = (UITextView *)tv;
+                if (textView.text.length == 0) {
+                    textView.text = caption;
+                }
+                break;
+            } else {
+                NSString *cur = MFSafeString(tv, @"text");
+                if (cur.length == 0) {
+                    MFSafeSetValue(tv, @"setText:", caption);
+                }
+                break;
+            }
+        }
+    });
+}
+
 static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
                                                 NSArray * _Nullable preparedImages,
                                                 NSString * _Nullable preparedVideoPath) {
-    Class commitCls = NSClassFromString(@"WCCommitViewController");
+    BOOL preferForward = (payload.rawDataItem != nil &&
+                          (payload.kind == MFContentKindWebLink ||
+                           payload.kind == MFContentKindMusic ||
+                           payload.kind == MFContentKindMiniProgram));
+    Class commitCls = MFResolveCommitClass(preferForward);
     if (!commitCls) {
-        MFDiagnosticLog(@"WCCommitViewController not found");
+        MFDiagnosticLog(@"No native Moments compose controller class found");
         return nil;
     }
 
     UIViewController *vc = nil;
 
-    if (preparedImages.count > 0) {
-        NSArray<NSString *> *inits = @[@"initWithImages:", @"initWithImageArray:"];
-        for (NSString *selName in inits) {
-            SEL sel = NSSelectorFromString(selName);
-            if (!MFIsConcreteInstanceMethod(commitCls, sel)) continue;
+    if (preferForward && payload.rawDataItem) {
+        SEL dataItemInit = NSSelectorFromString(@"initWithDataItem:");
+        if (MFIsConcreteInstanceMethod(commitCls, dataItemInit)) {
             @try {
-                id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], sel, preparedImages);
+                id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], dataItemInit, payload.rawDataItem);
                 if ([obj isKindOfClass:UIViewController.class]) {
                     vc = (UIViewController *)obj;
-                    break;
                 }
             } @catch (__unused NSException *e) {}
+        }
+        if (!vc) {
+            Class newCommit = NSClassFromString(@"WCNewCommitViewController");
+            if (newCommit) commitCls = newCommit;
+        }
+    }
+
+    if (!vc && preparedImages.count > 0) {
+        SEL imgContactsSel = NSSelectorFromString(@"initWithImages:contacts:");
+        if (MFIsConcreteInstanceMethod(commitCls, imgContactsSel)) {
+            @try {
+                id obj = ((id (*)(id, SEL, id, id))objc_msgSend)([commitCls alloc], imgContactsSel, preparedImages, nil);
+                if ([obj isKindOfClass:UIViewController.class]) {
+                    vc = (UIViewController *)obj;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        if (!vc) {
+            NSArray<NSString *> *inits = @[@"initWithImages:", @"initWithImageArray:"];
+            for (NSString *selName in inits) {
+                SEL sel = NSSelectorFromString(selName);
+                if (!MFIsConcreteInstanceMethod(commitCls, sel)) continue;
+                @try {
+                    id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], sel, preparedImages);
+                    if ([obj isKindOfClass:UIViewController.class]) {
+                        vc = (UIViewController *)obj;
+                        break;
+                    }
+                } @catch (__unused NSException *e) {}
+            }
         }
     }
 
@@ -288,21 +397,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
-    if (!vc && payload.rawDataItem &&
-        (payload.kind == MFContentKindWebLink ||
-         payload.kind == MFContentKindMusic ||
-         payload.kind == MFContentKindMiniProgram)) {
-        SEL dataItemInit = NSSelectorFromString(@"initWithDataItem:");
-        if (MFIsConcreteInstanceMethod(commitCls, dataItemInit)) {
-            @try {
-                id obj = ((id (*)(id, SEL, id))objc_msgSend)([commitCls alloc], dataItemInit, payload.rawDataItem);
-                if ([obj isKindOfClass:UIViewController.class]) {
-                    vc = (UIViewController *)obj;
-                }
-            } @catch (__unused NSException *e) {}
-        }
-    }
-
     if (!vc) {
         @try {
             vc = [[commitCls alloc] init];
@@ -311,23 +405,18 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
         }
     }
 
+    MFDiagnosticLog(@"Created compose VC: %@", NSStringFromClass(vc.class));
+
     if (payload.caption.length > 0) {
-        MFSafeSetValue(vc, @"setDefaultText:", payload.caption);
-        MFSafeSetValue(vc, @"setContentDesc:", payload.caption);
-        MFSafeSetValue(vc, @"setText:", payload.caption);
+        MFPrefillCaptionOnComposeVC(vc, payload.caption);
     }
 
     if (preparedImages.count > 0) {
         MFSafeSetValue(vc, @"setImages:", preparedImages);
     }
-    if (payload.rawDataItem &&
-        (payload.kind == MFContentKindWebLink ||
-         payload.kind == MFContentKindMusic ||
-         payload.kind == MFContentKindMiniProgram)) {
+    if (preferForward && payload.rawDataItem) {
         MFSafeSetValue(vc, @"setDataItem:", payload.rawDataItem);
         MFSafeSetValue(vc, @"setForwardDataItem:", payload.rawDataItem);
-    }
-    if (payload.kind == MFContentKindWebLink || payload.kind == MFContentKindMusic || payload.kind == MFContentKindMiniProgram) {
         if (payload.webURL.length > 0) MFSafeSetValue(vc, @"setShareUrl:", payload.webURL);
         if (payload.title.length > 0) MFSafeSetValue(vc, @"setShareTitle:", payload.title);
     }
@@ -509,6 +598,7 @@ static void MFOnOperateBarForwardTap(UIButton *sender) {
 
 static void MFInjectIntoOperatePillView(UIView *pillView, id _Nullable explicitDataItem) {
     if (!MFIsForwardEnabled() || !pillView || pillView.bounds.size.width < 60) return;
+    if (pillView.hidden) pillView.hidden = NO;
 
     UIButton *likeBtn = nil;
     UIButton *commentBtn = nil;
@@ -523,33 +613,33 @@ static void MFInjectIntoOperatePillView(UIView *pillView, id _Nullable explicitD
     UIView *btnParent = commentBtn.superview;
     if (!btnParent) return;
 
-    UIButton *existing = [btnParent viewWithTag:kMFForwardButtonTag];
-    if (existing) {
-        objc_setAssociatedObject(existing, kMFOperateBarDataItemKey, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-
-    UIButton *forwardBtn = MFBuildForwardOperateButton(commentBtn);
-    objc_setAssociatedObject(forwardBtn, kMFOperateBarDataItemKey, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [forwardBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-        MFOnOperateBarForwardTap((UIButton *)action.sender);
-    }] forControlEvents:UIControlEventTouchUpInside];
-
     CGFloat btnW = MAX(commentBtn.bounds.size.width, 74.0);
     CGFloat btnH = MAX(commentBtn.bounds.size.height, pillView.bounds.size.height);
 
-    // Expand outer pill leftward so right edge remains anchored next to the •• button.
-    BOOL alreadyExpanded = [objc_getAssociatedObject(pillView, kMFOperateBarExpandedKey) boolValue];
-    if (!alreadyExpanded) {
+    UIButton *forwardBtn = [btnParent viewWithTag:kMFForwardButtonTag];
+    BOOL createdNew = NO;
+    if (!forwardBtn) {
+        forwardBtn = MFBuildForwardOperateButton(commentBtn);
+        [forwardBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+            MFOnOperateBarForwardTap((UIButton *)action.sender);
+        }] forControlEvents:UIControlEventTouchUpInside];
+        createdNew = YES;
+    }
+    objc_setAssociatedObject(forwardBtn, kMFOperateBarDataItemKey, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(pillView, kMFOperateBarExpandedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    // Re-expand leftward whenever WeChat resets the reused pill back to 2-button width.
+    CGFloat neededRight = CGRectGetMaxX(commentBtn.frame) + btnW;
+    CGFloat currentParentW = btnParent.bounds.size.width;
+    if (currentParentW < neededRight - 2.0) {
+        CGFloat delta = neededRight - currentParentW;
         CGFloat oldOuterW = pillView.frame.size.width;
         CGRect f = pillView.frame;
-        CGFloat newX = MAX(12.0, f.origin.x - btnW);
-        CGFloat actualGrow = (f.origin.x - newX) > 10.0 ? (f.origin.x - newX) : btnW;
+        CGFloat actualGrow = MAX(delta, 40.0);
         f.origin.x = MAX(12.0, f.origin.x - actualGrow);
         f.size.width += actualGrow;
         pillView.frame = f;
 
-        // Grow any full-width visual-effect / background container subviews proportionally.
         for (UIView *sub in pillView.subviews) {
             if (fabs(sub.frame.size.width - oldOuterW) < 4.0) {
                 CGRect sf = sub.frame;
@@ -562,30 +652,38 @@ static void MFInjectIntoOperatePillView(UIView *pillView, id _Nullable explicitD
             pf.size.width += actualGrow;
             btnParent.frame = pf;
         }
-        objc_setAssociatedObject(pillView, kMFOperateBarExpandedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     if ([btnParent isKindOfClass:UIStackView.class]) {
         UIStackView *stack = (UIStackView *)btnParent;
-        [stack addArrangedSubview:forwardBtn];
+        if (createdNew) {
+            [stack addArrangedSubview:forwardBtn];
+        }
     } else {
-        UIView *divider = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetMaxX(commentBtn.frame),
-                                                                   commentBtn.frame.origin.y + btnH * 0.25,
-                                                                   0.5,
-                                                                   btnH * 0.5)];
-        divider.tag = kMFForwardDividerTag;
-        divider.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22];
-        [btnParent addSubview:divider];
-
+        UIView *divider = [btnParent viewWithTag:kMFForwardDividerTag];
+        if (!divider) {
+            divider = [[UIView alloc] initWithFrame:CGRectZero];
+            divider.tag = kMFForwardDividerTag;
+            divider.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22];
+            [btnParent addSubview:divider];
+        }
+        divider.frame = CGRectMake(CGRectGetMaxX(commentBtn.frame),
+                                   commentBtn.frame.origin.y + btnH * 0.25,
+                                   0.5,
+                                   btnH * 0.5);
         forwardBtn.frame = CGRectMake(CGRectGetMaxX(commentBtn.frame),
                                       commentBtn.frame.origin.y,
                                       btnW,
                                       btnH);
-        [btnParent addSubview:forwardBtn];
+        if (createdNew) {
+            [btnParent addSubview:forwardBtn];
+        }
     }
 
-    gMFLastMenuHit = [NSString stringWithFormat:@"已命中原生操作栏(%@)", NSStringFromClass(pillView.class)];
-    MFDiagnosticLog(@"Injected forward button into operate pill: %@", NSStringFromClass(pillView.class));
+    if (createdNew) {
+        gMFLastMenuHit = [NSString stringWithFormat:@"已命中原生操作栏(%@)", NSStringFromClass(pillView.class)];
+        MFDiagnosticLog(@"Injected forward button into operate pill: %@", NSStringFromClass(pillView.class));
+    }
 }
 
 static void MFScanWindowForOperatePill(id _Nullable explicitDataItem) {
@@ -602,7 +700,6 @@ static void MFScanWindowForOperatePill(id _Nullable explicitDataItem) {
             MFInjectIntoOperatePillView(v, explicitDataItem);
             return;
         }
-        // Fallback: detect any compact pill container holding both 赞/取消 and 评论 buttons.
         if (v.bounds.size.height >= 28.0 && v.bounds.size.height <= 64.0 &&
             v.bounds.size.width >= 100.0 && v.bounds.size.width <= 320.0) {
             UIButton *l = nil, *c = nil;
@@ -657,6 +754,9 @@ static void MFHook_OnOperate(id self, SEL cmd, id sender) {
 
 static void (*gOrigOperateShowWithItem)(id, SEL, id, CGPoint) = NULL;
 static void MFHook_OperateShowWithItem(id self, SEL cmd, id itemData, CGPoint tipPoint) {
+    if ([self isKindOfClass:UIView.class]) {
+        ((UIView *)self).hidden = NO;
+    }
     if (gOrigOperateShowWithItem) gOrigOperateShowWithItem(self, cmd, itemData, tipPoint);
     if ([self isKindOfClass:UIView.class]) {
         MFRecordActiveContext(self, itemData);
