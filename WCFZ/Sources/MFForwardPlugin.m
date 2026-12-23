@@ -573,12 +573,208 @@ static void MFPresentNativeCompose(UIViewController *composeVC) {
     }];
 }
 
+#pragma mark - On-Demand Native WeChat Download (Only When User Taps Forward)
+
+static id _Nullable MFGetWCFacadeService(void) {
+    Class centerCls = NSClassFromString(@"MMServiceCenter");
+    Class facadeCls = NSClassFromString(@"WCFacade");
+    if (!centerCls || !facadeCls) return nil;
+    SEL defaultSel = NSSelectorFromString(@"defaultCenter");
+    if (![centerCls respondsToSelector:defaultSel]) return nil;
+    @try {
+        id center = ((id (*)(id, SEL))objc_msgSend)(centerCls, defaultSel);
+        SEL getSvcSel = NSSelectorFromString(@"getService:");
+        if (center && [center respondsToSelector:getSvcSel]) {
+            return ((id (*)(id, SEL, Class))objc_msgSend)(center, getSvcSel, facadeCls);
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static BOOL MFInvokeOneObjectArg(id target, NSString *selectorName, id arg) {
+    if (!target || !arg || selectorName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selectorName);
+    Class cls = object_getClass(target);
+    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char *argType = method_copyArgumentType(m, 2);
+    BOOL ok = (argType && argType[0] == '@');
+    if (argType) free(argType);
+    if (!ok) return NO;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL MFInvokeDownloadMediaWithType(id facade, id mediaItem, NSInteger downloadType) {
+    if (!facade || !mediaItem) return NO;
+    NSArray<NSString *> *sels = @[@"downloadMedia:downloadType:", @"forceDownloadMedia:downloadType:", @"beginDownloadMedia:downloadType:"];
+    for (NSString *selName in sels) {
+        SEL sel = NSSelectorFromString(selName);
+        Class cls = object_getClass(facade);
+        if (!MFIsConcreteInstanceMethod(cls, sel)) continue;
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m || method_getNumberOfArguments(m) != 4) continue;
+        char *a1 = method_copyArgumentType(m, 2);
+        char *a2 = method_copyArgumentType(m, 3);
+        BOOL ok = (a1 && a1[0] == '@' && a2 && (a2[0] == 'i' || a2[0] == 'I' || a2[0] == 'q' || a2[0] == 'Q' || a2[0] == 'l' || a2[0] == 'L'));
+        char t2 = a2 ? a2[0] : '\0';
+        if (a1) free(a1);
+        if (a2) free(a2);
+        if (!ok) continue;
+        @try {
+            if (t2 == 'i' || t2 == 'I') {
+                ((void (*)(id, SEL, id, int))objc_msgSend)(facade, sel, mediaItem, (int)downloadType);
+            } else {
+                ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(facade, sel, mediaItem, downloadType);
+            }
+            return YES;
+        } @catch (__unused NSException *e) {}
+    }
+    return NO;
+}
+
+static void MFLogFacadeDownloadMethodsOnce(id facade) {
+    static BOOL logged = NO;
+    if (logged || !facade) return;
+    logged = YES;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(object_getClass(facade), &count);
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = sel_getName(method_getName(methods[i]));
+        if (!name) continue;
+        if ((strstr(name, "Download") || strstr(name, "download")) && hits.count < 24) {
+            NSString *s = [NSString stringWithUTF8String:name];
+            if (s) [hits addObject:s];
+        }
+    }
+    if (methods) free(methods);
+    MFDiagnosticLog(@"WCFacade download selectors: %@", [hits componentsJoinedByString:@", "]);
+}
+
+static NSString * _Nullable MFResolveLiveLocalPath(MFMediaAsset *asset, BOOL isVideo) {
+    if (isVideo) {
+        if (MFValidLocalFileSize(asset.localVideoPath) > 1024) return asset.localVideoPath;
+        id raw = asset.rawItem;
+        if (raw) {
+            NSArray<NSString *> *sels = @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath"];
+            for (NSString *s in sels) {
+                NSString *p = MFSafeString(raw, s);
+                if (MFValidLocalFileSize(p) > 1024) return p;
+            }
+        }
+        return nil;
+    } else {
+        if (MFValidLocalFileSize(asset.localImagePath) > 256) return asset.localImagePath;
+        id raw = asset.rawItem;
+        if (raw) {
+            NSArray<NSString *> *sels = @[@"pathForImage", @"getPathForImage", @"pathForData", @"tmpPathForImage", @"pathForPreview", @"getThumbImagePath"];
+            for (NSString *s in sels) {
+                NSString *p = MFSafeString(raw, s);
+                if (MFValidLocalFileSize(p) > 256) return p;
+            }
+        }
+        return nil;
+    }
+}
+
+static UIImage * _Nullable MFGetCachedNativeImage(MFMediaAsset *asset) {
+    NSString *p = MFResolveLiveLocalPath(asset, NO);
+    if (p.length > 0) {
+        UIImage *img = [UIImage imageWithContentsOfFile:p];
+        if (img) return img;
+    }
+    id raw = asset.rawItem;
+    if (!raw) return nil;
+    id cached = MFSafeValue(raw, @"imageFromCache") ?: MFSafeValue(raw, @"getImage");
+    if ([cached isKindOfClass:UIImage.class]) return (UIImage *)cached;
+    id facade = MFGetWCFacadeService();
+    if (facade) {
+        SEL getImgSel = NSSelectorFromString(@"getImageFromMedia:");
+        if (MFIsConcreteInstanceMethod(object_getClass(facade), getImgSel)) {
+            @try {
+                id img = ((id (*)(id, SEL, id))objc_msgSend)(facade, getImgSel, raw);
+                if ([img isKindOfClass:UIImage.class]) return (UIImage *)img;
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return nil;
+}
+
+static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
+    id raw = asset.rawItem;
+    if (!raw) return NO;
+    id facade = MFGetWCFacadeService();
+    __block BOOL triggered = NO;
+    void (^work)(void) = ^{
+        if (facade) {
+            if (isVideo) {
+                for (NSString *sel in @[@"beginDownloadVideoWithMediaItem:", @"downloadVideo:", @"startDownloadVideo:", @"forceDownloadVideo:", @"downloadSight:"]) {
+                    if (MFInvokeOneObjectArg(facade, sel, raw)) { triggered = YES; break; }
+                }
+                if (!triggered) {
+                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 4) || MFInvokeDownloadMediaWithType(facade, raw, 21);
+                }
+            } else {
+                for (NSString *sel in @[@"forceDownloadImage:", @"forceDownloadImageWithMediaItem:", @"downloadImage:", @"startDownloadImage:", @"downloadImageWithMediaItem:"]) {
+                    if (MFInvokeOneObjectArg(facade, sel, raw)) { triggered = YES; break; }
+                }
+                if (!triggered) {
+                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 1);
+                }
+            }
+            if (!triggered) {
+                MFLogFacadeDownloadMethodsOnce(facade);
+            }
+        }
+        if (!triggered) {
+            for (NSString *selName in (isVideo ? @[@"downloadSight", @"startDownload"] : @[@"startDownload"])) {
+                SEL sel = NSSelectorFromString(selName);
+                if (MFIsConcreteInstanceMethod(object_getClass(raw), sel)) {
+                    @try {
+                        ((void (*)(id, SEL))objc_msgSend)(raw, sel);
+                        triggered = YES;
+                        break;
+                    } @catch (__unused NSException *e) {}
+                }
+            }
+        }
+    };
+    if (NSThread.isMainThread) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    MFDiagnosticLog(@"On-demand native download triggered=%d isVideo=%d facade=%@", triggered ? 1 : 0, isVideo ? 1 : 0, facade ? @"YES" : @"NO");
+    return triggered;
+}
+
+static BOOL MFNeedsOnDemandDownload(MFForwardPayload *payload) {
+    if (payload.kind == MFContentKindVideo) {
+        MFMediaAsset *first = payload.mediaAssets.firstObject;
+        return first != nil && MFResolveLiveLocalPath(first, YES) == nil;
+    }
+    if (payload.kind == MFContentKindImages || payload.kind == MFContentKindLivePhoto) {
+        for (MFMediaAsset *asset in payload.mediaAssets) {
+            if (!MFGetCachedNativeImage(asset)) return YES;
+        }
+    }
+    return NO;
+}
+
 BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
     if (!MFIsForwardEnabled() || gMFPresentingCompose) return NO;
     id target = dataItem ?: gMFCurrentDataItem;
     MFForwardPayload *payload = MFExtractPayload(target);
     if (!payload || !payload.hasForwardableContent) {
-        MFDiagnosticLog(@"No forwardable payload extracted from %@", target ? NSStringFromClass(object_getClass(target)) : @"nil");
+        MFDiagnosticLog(@"No forwardable payload extracted from %@ (rawType=%ld)",
+                        target ? NSStringFromClass(object_getClass(target)) : @"nil",
+                        payload ? (long)payload.rawContentType : -1L);
         MFShowBriefNotice(@"未获取到可转发的朋友圈内容");
         return NO;
     }
@@ -589,15 +785,32 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                     (long)payload.rawContentType,
                     (unsigned long)payload.mediaAssets.count);
 
+    BOOL needWait = MFNeedsOnDemandDownload(payload);
+    __block UIAlertController *loadingAlert = nil;
+    if (needWait) {
+        UIViewController *top = gMFCurrentMomentsVC ?: MFTopViewController(nil);
+        if (top && !top.presentedViewController) {
+            loadingAlert = [UIAlertController alertControllerWithTitle:nil
+                                                               message:@"正在获取素材…"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+            [top presentViewController:loadingAlert animated:NO completion:nil];
+        }
+    }
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray *preparedImages = [NSMutableArray array];
         NSString *preparedVideoPath = nil;
 
         if (payload.kind == MFContentKindImages || payload.kind == MFContentKindLivePhoto) {
             for (MFMediaAsset *asset in payload.mediaAssets) {
-                UIImage *img = nil;
-                if (asset.localImagePath.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:asset.localImagePath]) {
-                    img = [UIImage imageWithContentsOfFile:asset.localImagePath];
+                UIImage *img = MFGetCachedNativeImage(asset);
+                if (!img) {
+                    if (MFTriggerOnDemandNativeDownload(asset, NO)) {
+                        for (int attempt = 0; attempt < 20 && !img; attempt++) {
+                            [NSThread sleepForTimeInterval:0.25];
+                            img = MFGetCachedNativeImage(asset);
+                        }
+                    }
                 }
                 if (!img && asset.imageURL.length > 0) {
                     NSData *data = MFLoadDataForURLString(asset.imageURL);
@@ -611,8 +824,9 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
 
                 NSString *livePath = nil;
                 if (asset.isLivePhoto) {
-                    if (asset.localVideoPath.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:asset.localVideoPath]) {
-                        livePath = asset.localVideoPath;
+                    NSString *lp = MFResolveLiveLocalPath(asset, YES);
+                    if (lp.length > 0) {
+                        livePath = lp;
                     } else if (asset.videoURL.length > 0) {
                         livePath = MFDownloadToTempFile(asset.videoURL, @"mov");
                     }
@@ -620,15 +834,25 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                 id mediaObj = MFBuildNativeImageObject(img, livePath);
                 if (mediaObj) [preparedImages addObject:mediaObj];
             }
+            MFDiagnosticLog(@"Prepared images count=%lu/%lu", (unsigned long)preparedImages.count, (unsigned long)payload.mediaAssets.count);
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
-            if (MFValidLocalFileSize(first.localVideoPath) > 1024) {
+            NSString *srcPath = MFResolveLiveLocalPath(first, YES);
+            if (!srcPath && first) {
+                if (MFTriggerOnDemandNativeDownload(first, YES)) {
+                    for (int attempt = 0; attempt < 32 && !srcPath; attempt++) {
+                        [NSThread sleepForTimeInterval:0.25];
+                        srcPath = MFResolveLiveLocalPath(first, YES);
+                    }
+                }
+            }
+            if (MFValidLocalFileSize(srcPath) > 1024) {
                 NSString *copyName = [NSString stringWithFormat:@"mf_copy_%@.mp4", NSUUID.UUID.UUIDString];
                 NSString *copyPath = [NSTemporaryDirectory() stringByAppendingPathComponent:copyName];
-                if ([NSFileManager.defaultManager copyItemAtPath:first.localVideoPath toPath:copyPath error:nil]) {
+                if ([NSFileManager.defaultManager copyItemAtPath:srcPath toPath:copyPath error:nil]) {
                     preparedVideoPath = copyPath;
                 } else {
-                    preparedVideoPath = first.localVideoPath;
+                    preparedVideoPath = srcPath;
                 }
             } else if (first.videoURL.length > 0) {
                 preparedVideoPath = MFDownloadToTempFile(first.videoURL, @"mp4");
@@ -640,10 +864,26 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            UIViewController *composeVC = MFCreateNativeCommitVC(payload,
-                                                                 preparedImages.count > 0 ? preparedImages : nil,
-                                                                 preparedVideoPath);
-            MFPresentNativeCompose(composeVC);
+            void (^finish)(void) = ^{
+                BOOL expectsMedia = (payload.kind == MFContentKindVideo ||
+                                     payload.kind == MFContentKindImages ||
+                                     payload.kind == MFContentKindLivePhoto);
+                BOOL hasMedia = (preparedImages.count > 0 || preparedVideoPath.length > 0);
+                if (expectsMedia && !hasMedia) {
+                    gMFPresentingCompose = NO;
+                    MFShowBriefNotice(@"素材尚未加载，请先点开图片或视频后再转发");
+                    return;
+                }
+                UIViewController *composeVC = MFCreateNativeCommitVC(payload,
+                                                                     preparedImages.count > 0 ? preparedImages : nil,
+                                                                     preparedVideoPath);
+                MFPresentNativeCompose(composeVC);
+            };
+            if (loadingAlert && loadingAlert.presentingViewController) {
+                [loadingAlert dismissViewControllerAnimated:NO completion:finish];
+            } else {
+                finish();
+            }
         });
     });
 

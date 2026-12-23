@@ -40,6 +40,12 @@ static NSString * const kMFEnabledDefaultsKey = @"local.momentsforward.enabled";
     if (self.webURL.length > 0) return YES;
     if (self.miniProgramUsername.length > 0) return YES;
     if (self.title.length > 0) return YES;
+    if (self.rawDataItem != nil &&
+        (self.kind == MFContentKindWebLink ||
+         self.kind == MFContentKindMusic ||
+         self.kind == MFContentKindMiniProgram)) {
+        return YES;
+    }
     return NO;
 }
 
@@ -247,7 +253,10 @@ MFContentKind MFClassifyContentType(NSInteger rawType,
     if (rawType == 1) {
         return assets.count > 0 ? MFContentKindImages : (caption.length > 0 ? MFContentKindText : MFContentKindUnknown);
     }
-    if (rawType == 3 || rawType == 10 || rawType == 14 || rawType == 26 || rawType == 28 || rawType == 34 || rawType == 45) {
+    if (rawType == 28 || rawType == 34 || rawType == 45 || rawType == 50 || rawType == 53) {
+        return MFContentKindWebLink;
+    }
+    if (rawType == 3 || rawType == 10 || rawType == 14 || rawType == 26) {
         return webURL.length > 0 ? MFContentKindWebLink : (caption.length > 0 ? MFContentKindText : MFContentKindWebLink);
     }
     if (rawType == 2) {
@@ -279,7 +288,12 @@ MFForwardPayload * _Nullable MFExtractPayload(id _Nullable dataItem) {
     payload.desc = MFFirstNonEmptyString(contentObj, @[@"desc", @"linkDesc", @"summary"]);
     payload.webURL = MFFirstNonEmptyString(contentObj, @[@"contentUrl", @"url", @"linkUrl"]);
     if (payload.title.length == 0) {
-        id finderItem = MFSafeValue(contentObj, @"finderShareItem") ?: MFSafeValue(contentObj, @"finderLiveShareItem") ?: MFSafeValue(contentObj, @"megaVideoShareItem");
+        id finderItem = MFSafeValue(contentObj, @"finderShareItem") ?:
+                        MFSafeValue(contentObj, @"finderLiveShareItem") ?:
+                        MFSafeValue(contentObj, @"megaVideoShareItem") ?:
+                        MFSafeValue(contentObj, @"finderTopicShareItem") ?:
+                        MFSafeValue(contentObj, @"wcFinderShareItem") ?:
+                        MFSafeValue(contentObj, @"shareFinderObject");
         if (finderItem) {
             payload.title = MFFirstNonEmptyString(finderItem, @[@"desc", @"nickname", @"title"]) ?: @"视频号";
         }

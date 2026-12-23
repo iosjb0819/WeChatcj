@@ -216,14 +216,33 @@ static void TestMomentsExtractor(void) {
     MFForwardPayload *p4 = MFExtractPayload(linkItem);
     Expect(p4.kind == MFContentKindWebLink && [p4.webURL isEqualToString:@"article://demo/item-1"], @"WebLink extraction");
 
-    // Finder / 视频号 (rawType 28)
+    // Finder / 视频号 (rawType 28 with caption & no webURL)
     MockDataItem *finderItem = [MockDataItem new];
+    finderItem.contentDesc = @"看看这个视频号";
     MockContentObj *finderObj = [MockContentObj new];
     finderObj.type = 28;
-    finderObj.title = @"视频号测试";
     finderItem.contentObj = finderObj;
     MFForwardPayload *p5 = MFExtractPayload(finderItem);
-    Expect(p5.kind == MFContentKindWebLink && p5.rawContentType == 28, @"Finder rawType=28 extraction");
+    Expect(p5.kind == MFContentKindWebLink && p5.rawContentType == 28 && p5.hasForwardableContent, @"Finder rawType=28 with caption stays WebLink");
+
+    // Finder / 视频号 (rawType 28 with empty caption & empty title)
+    MockDataItem *finderBare = [MockDataItem new];
+    MockContentObj *finderBareObj = [MockContentObj new];
+    finderBareObj.type = 28;
+    finderBare.contentObj = finderBareObj;
+    MFForwardPayload *p6 = MFExtractPayload(finderBare);
+    Expect(p6.kind == MFContentKindWebLink && p6.hasForwardableContent, @"Finder rawType=28 empty caption/title is forwardable");
+
+    // Finder / 视频号 variants (rawType 34/45/50/53)
+    for (NSNumber *rt in @[@34, @45, @50, @53]) {
+        MockDataItem *fi = [MockDataItem new];
+        MockContentObj *fo = [MockContentObj new];
+        fo.type = rt.integerValue;
+        fi.contentObj = fo;
+        MFForwardPayload *pf = MFExtractPayload(fi);
+        Expect(pf.kind == MFContentKindWebLink && pf.hasForwardableContent,
+               [NSString stringWithFormat:@"Finder rawType=%@ forwardable", rt]);
+    }
 }
 
 static void TestChatMotionAndHistory(void) {

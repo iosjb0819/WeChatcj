@@ -213,6 +213,31 @@ int main(void) {
         MFAssert([pMP.miniProgramUsername isEqualToString:@"gh_1234567890ab@app"], "miniprogram_username");
         MFAssert([pMP.miniProgramPath isEqualToString:@"pages/index/index"], "miniprogram_path");
 
+        // 9b. Finder / 视频号 posts (with caption, bare without caption/title, and 34/45/50/53 variants)
+        MockContentObj *finderObj = [[MockContentObj alloc] init];
+        finderObj.type = 28;
+        MockDataItem *finderItem = [[MockDataItem alloc] init];
+        finderItem.tid = @"1008";
+        finderItem.contentDesc = @"推荐这个视频号";
+        finderItem.contentObj = finderObj;
+        MFForwardPayload *pFinder = MFExtractPayload(finderItem);
+        MFAssert(pFinder.kind == MFContentKindWebLink && pFinder.hasForwardableContent, "finder_28_with_caption");
+
+        MockDataItem *finderBare = [[MockDataItem alloc] init];
+        finderBare.tid = @"1009";
+        finderBare.contentObj = finderObj;
+        MFForwardPayload *pFinderBare = MFExtractPayload(finderBare);
+        MFAssert(pFinderBare.kind == MFContentKindWebLink && pFinderBare.hasForwardableContent, "finder_28_bare");
+
+        for (NSNumber *rt in @[@34, @45, @50, @53]) {
+            MockContentObj *fo = [[MockContentObj alloc] init];
+            fo.type = rt.integerValue;
+            MockDataItem *fi = [[MockDataItem alloc] init];
+            fi.contentObj = fo;
+            MFForwardPayload *pf = MFExtractPayload(fi);
+            MFAssert(pf.kind == MFContentKindWebLink && pf.hasForwardableContent, "finder_variant_forwardable");
+        }
+
         // 10. Safety checks on missing / non-existent selectors and nil
         MFAssert(MFExtractPayload(nil) == nil, "nil_item_safe");
         MFAssert(MFSafeString(textItem, @"nonExistentSelectorXYZ") == nil, "missing_selector_safe");
