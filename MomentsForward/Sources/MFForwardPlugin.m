@@ -20,7 +20,6 @@ static BOOL gMFHooksInstalled = NO;
 static int gMFInstalledHookCount = 0;
 static NSString *gMFLastMenuHit = @"尚未在朋友圈触发菜单";
 static BOOL gMFPresentingCompose = NO;
-static BOOL gMFInjectingMenuItem = NO;
 
 #pragma mark - Helpers
 
@@ -838,10 +837,25 @@ static BOOL MFSwizzleInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *origOut
 
 #pragma mark - Context Tracking & Operate Pill Hooks
 
-static void (*gOrigCellSetDataItem)(id, SEL, id) = NULL;
-static void MFHook_CellSetDataItem(id self, SEL cmd, id dataItem) {
-    if (gOrigCellSetDataItem) gOrigCellSetDataItem(self, cmd, dataItem);
-    MFRecordActiveContext(self, dataItem);
+static BOOL MFSwizzleSetDataItemOnClass(Class cls) {
+    if (!cls) return NO;
+    SEL sel = NSSelectorFromString(@"setDataItem:");
+    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char *ret = method_copyReturnType(m);
+    char *arg = method_copyArgumentType(m, 2);
+    BOOL ok = (ret && strcmp(ret, "v") == 0 && arg && arg[0] == '@');
+    if (ret) free(ret);
+    if (arg) free(arg);
+    if (!ok) return NO;
+    IMP oldIMP = method_getImplementation(m);
+    IMP newIMP = imp_implementationWithBlock(^(id selfObj, id dataItem) {
+        ((void (*)(id, SEL, id))oldIMP)(selfObj, sel, dataItem);
+        MFRecordActiveContext(selfObj, dataItem);
+    });
+    class_replaceMethod(cls, sel, newIMP, method_getTypeEncoding(m));
+    return YES;
 }
 
 static void (*gOrigOnOperate)(id, SEL, id) = NULL;
@@ -888,57 +902,7 @@ static void MFHook_DetailViewDidAppear(id self, SEL cmd, BOOL animated) {
     MFRecordActiveContext(self, item);
 }
 
-#pragma mark - Long-Press Native Menu Hooks (MMMenuController / UIMenuController / WCActionSheet)
-
-static void (*gOrigMenuSetItems)(id, SEL, NSArray *) = NULL;
-static void MFHook_MenuSetItems(id self, SEL cmd, NSArray *items) {
-    if (!MFIsForwardEnabled() || gMFInjectingMenuItem || !gOrigMenuSetItems) {
-        if (gOrigMenuSetItems) gOrigMenuSetItems(self, cmd, items);
-        return;
-    }
-    UIViewController *top = MFTopViewController(nil);
-    BOOL inMoments = MFIsMomentsViewController(top) || (gMFCurrentMomentsVC && gMFCurrentMomentsVC.view.window != nil);
-    if (inMoments && gMFCurrentDataItem && [items isKindOfClass:NSArray.class] && items.count > 0) {
-        BOOL alreadyHasForward = NO;
-        for (id menuItem in items) {
-            NSString *title = MFSafeString(menuItem, @"title");
-            if ([title isEqualToString:kMFForwardMenuTitle]) {
-                alreadyHasForward = YES;
-                break;
-            }
-        }
-        if (!alreadyHasForward) {
-            Class itemCls = object_getClass(items.firstObject);
-            if (!itemCls) itemCls = UIMenuItem.class;
-            SEL initSel = NSSelectorFromString(@"initWithTitle:action:");
-            if (MFIsConcreteInstanceMethod(itemCls, initSel)) {
-                gMFInjectingMenuItem = YES;
-                @try {
-                    id forwardItem = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
-                        [itemCls alloc], initSel, kMFForwardMenuTitle, @selector(mf_onForwardMenuTap:));
-                    if (forwardItem) {
-                        NSMutableArray *updated = [items mutableCopy];
-                        [updated addObject:forwardItem];
-                        gOrigMenuSetItems(self, cmd, updated);
-                        gMFLastMenuHit = @"已命中长按菜单";
-                        MFDiagnosticLog(@"Injected native menu item into %@", NSStringFromClass(object_getClass(self)));
-                        gMFInjectingMenuItem = NO;
-                        return;
-                    }
-                } @catch (__unused NSException *e) {
-                } @finally {
-                    gMFInjectingMenuItem = NO;
-                }
-            }
-        }
-    }
-    gOrigMenuSetItems(self, cmd, items);
-}
-
-static void MFOnForwardMenuAction(id self, SEL cmd, id sender) {
-    id item = MFExtractDataItemFromObject(self) ?: gMFCurrentDataItem;
-    MFOpenNativeComposeForDataItem(item);
-}
+#pragma mark - Moments Action Sheet Hook (WCActionSheet only; never touches chat MMMenuController/UIMenuController)
 
 static void (*gOrigWCActionSheetShow)(id, SEL, id) = NULL;
 static void (*gOrigWCActionSheetClicked)(id, SEL, NSInteger) = NULL;
@@ -1117,11 +1081,6 @@ void MFInstallMomentsForwardHooks(void) {
     if (gMFHooksInstalled) return;
     int installedCount = 0;
 
-    SEL actionSel = @selector(mf_onForwardMenuTap:);
-    if (!class_getInstanceMethod(UIResponder.class, actionSel)) {
-        class_addMethod(UIResponder.class, actionSel, (IMP)MFOnForwardMenuAction, "v@:@");
-    }
-
     // 1. Moments Operate Float Pill ([ ♡ 赞 | 💬 评论 ])
     Class operateCls = NSClassFromString(@"WCOperateFloatView");
     if (operateCls) {
@@ -1133,7 +1092,7 @@ void MFInstallMomentsForwardHooks(void) {
         }
     }
 
-    // 2. Context tracking on Moments cells & timeline controller
+    // 2. Context tracking on Moments cells & timeline controller (per-class IMP closure)
     NSArray<NSString *> *cellClasses = @[
         @"WCTimeLineCellView",
         @"WCContentItemBaseView",
@@ -1143,8 +1102,7 @@ void MFInstallMomentsForwardHooks(void) {
     ];
     for (NSString *name in cellClasses) {
         Class cls = NSClassFromString(name);
-        if (!cls) continue;
-        if (MFSwizzleInstanceMethod(cls, NSSelectorFromString(@"setDataItem:"), (IMP)MFHook_CellSetDataItem, (IMP *)&gOrigCellSetDataItem)) {
+        if (MFSwizzleSetDataItemOnClass(cls)) {
             installedCount++;
         }
     }
@@ -1155,16 +1113,6 @@ void MFInstallMomentsForwardHooks(void) {
             installedCount++;
         }
         if (MFSwizzleInstanceMethod(tlVC, NSSelectorFromString(@"viewDidAppear:"), (IMP)MFHook_DetailViewDidAppear, (IMP *)&gOrigDetailViewDidAppear)) {
-            installedCount++;
-        }
-    }
-
-    // 3. Long-press native menus
-    NSArray<NSString *> *menuClasses = @[@"MMMenuController", @"UIMenuController"];
-    for (NSString *name in menuClasses) {
-        Class cls = NSClassFromString(name);
-        if (!cls) continue;
-        if (MFSwizzleInstanceMethod(cls, NSSelectorFromString(@"setMenuItems:"), (IMP)MFHook_MenuSetItems, (IMP *)&gOrigMenuSetItems)) {
             installedCount++;
         }
     }
