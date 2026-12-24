@@ -13,6 +13,7 @@ CLANG=$(xcrun --find clang)
   Sources/WCFZRegistration.m \
   Sources/FEHooks.m \
   Sources/MFDataExtractor.m \
+  Sources/MFAutoForwardStore.m \
   Sources/BSReadingHistory.m \
   Tests/WCFZTests.m \
   -o build/WCFZTests
@@ -34,6 +35,7 @@ for ARCH in arm64 arm64e; do
     Sources/FEHooks.m \
     Sources/FESwipeFloat.m \
     Sources/MFDataExtractor.m \
+    Sources/MFAutoForwardStore.m \
     Sources/MFForwardPlugin.m \
     Sources/WCFZ.m \
     -o "build/WCFZ-$ARCH.dylib"

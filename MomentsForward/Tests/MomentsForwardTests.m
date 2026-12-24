@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import "MFDataExtractor.h"
+#import "MFAutoForwardStore.h"
 #import "MFPluginRegistration.h"
 
 static int gPassed = 0;
@@ -244,6 +245,26 @@ int main(void) {
         MFAssert(MFSafeInteger(textItem, @"nonExistentIntXYZ", -1) == -1, "missing_int_safe");
         MFAssert(!MFIsConcreteInstanceMethod(MockDataItem.class, NSSelectorFromString(@"nonExistentSelectorXYZ")), "nonexistent_not_concrete");
         MFAssert(MFIsConcreteInstanceMethod(MockDataItem.class, @selector(contentDesc)), "real_selector_is_concrete");
+
+        // 11. Auto-forward store tests
+        NSString *suite = [NSString stringWithFormat:@"local.mf.test.%@", NSUUID.UUID.UUIDString];
+        NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        MFAutoForwardSetDefaultsSuiteForTesting(ud);
+        MFAssert(!MFIsAutoForwardEnabled(), "auto_default_off");
+        MFAutoForwardAddTargets(@[@{@"username": @"wxid_friend1", @"displayName": @"好友一"}]);
+        MFAssert(MFAutoForwardTargets().count == 1, "auto_target_added");
+        MFAssert([MFAutoForwardTargetSummary() isEqualToString:@"好友一"], "auto_single_summary");
+        MFSetAutoForwardEnabled(YES);
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        MFAssert(!MFAutoForwardShouldForwardItem(@"old_1", @"wxid_friend1", @"wxid_me", now - 600), "auto_old_blocked");
+        MFAssert(!MFAutoForwardShouldForwardItem(@"self_1", @"wxid_me", @"wxid_me", now + 10), "auto_self_blocked");
+        MFAssert(MFAutoForwardShouldForwardItem(@"new_1", @"wxid_friend1", @"wxid_me", now + 10), "auto_new_allowed");
+        MFAutoForwardMarkForwardedItemID(@"new_1");
+        MFAssert(!MFAutoForwardShouldForwardItem(@"new_1", @"wxid_friend1", @"wxid_me", now + 10), "auto_dedup_blocked");
+        MFAutoForwardRemoveTargetUsername(@"wxid_friend1");
+        MFAssert(MFAutoForwardTargets().count == 0, "auto_target_removed");
+        MFAutoForwardSetDefaultsSuiteForTesting(nil);
+        [ud removePersistentDomainForName:suite];
 
         printf("MomentsForwardTests: %d passed, %d failed\n", gPassed, gFailed);
         return gFailed == 0 ? 0 : 1;

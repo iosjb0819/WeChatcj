@@ -8,7 +8,7 @@ CLANG=$(xcrun --find clang)
 
 "$CLANG" -isysroot "$MACSDK" -fobjc-arc -framework Foundation \
   -Wall -Wextra -Werror -Wno-unused-parameter \
-  -I Sources Sources/MFDataExtractor.m Sources/MFPluginRegistration.m Tests/MomentsForwardTests.m \
+  -I Sources Sources/MFDataExtractor.m Sources/MFAutoForwardStore.m Sources/MFPluginRegistration.m Tests/MomentsForwardTests.m \
   -o build/MomentsForwardTests
 build/MomentsForwardTests
 
@@ -17,7 +17,7 @@ for ARCH in arm64 arm64e; do
     -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework AVFoundation -framework CoreMedia \
     -install_name @rpath/MomentsForward.dylib \
-    Sources/MFDataExtractor.m Sources/MFPluginRegistration.m Sources/MFForwardPlugin.m Sources/MomentsForward.m \
+    Sources/MFDataExtractor.m Sources/MFAutoForwardStore.m Sources/MFPluginRegistration.m Sources/MFForwardPlugin.m Sources/MomentsForward.m \
     -o "build/MomentsForward-$ARCH.dylib"
 done
 

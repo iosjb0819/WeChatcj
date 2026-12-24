@@ -12,6 +12,7 @@
 #import "FEHooks.h"
 #import "FESwipeFloat.h"
 #import "MFDataExtractor.h"
+#import "MFAutoForwardStore.h"
 #import "MFForwardPlugin.h"
 #include <math.h>
 
@@ -184,11 +185,11 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 1; }
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section { return 6; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section { return 7; }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)p {
     UITableViewCell *c = WCFZSettingsCell();
-    c.textLabel.text = @[@"配置状态", @"浮窗模块", @"朋友圈模块", @"重新读取配置", @"导出诊断日志", @"版本"][p.row];
+    c.textLabel.text = @[@"配置状态", @"浮窗模块", @"朋友圈模块", @"自动转圈", @"重新读取配置", @"导出诊断日志", @"版本"][p.row];
     if (p.row == 0) {
         c.detailTextLabel.text = WCFZSettings.shared.available ? @"正常" : @"读取异常";
         c.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -198,7 +199,10 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
     } else if (p.row == 2) {
         c.detailTextLabel.text = MFCurrentHookStatusSummary();
         c.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (p.row == 5) {
+    } else if (p.row == 3) {
+        c.detailTextLabel.text = MFAutoForwardStatusSummary();
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (p.row == 6) {
         c.detailTextLabel.text = WCFZ_VERSION_LABEL;
         c.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
@@ -209,10 +213,10 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)p {
     [tv deselectRowAtIndexPath:p animated:YES];
-    if (p.row == 3) {
+    if (p.row == 4) {
         [WCFZSettings.shared reload];
         [tv reloadData];
-    } else if (p.row == 4) {
+    } else if (p.row == 5) {
         [self exportLog:p];
     }
 }
@@ -253,7 +257,7 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
     switch (section) {
         case 0: return 10; // 聊天
         case 1: return 2;  // 浮窗
-        case 2: return 1;  // 朋友圈
+        case 2: return 3;  // 朋友圈
         default: return 1; // 诊断与版本
     }
 }
@@ -283,7 +287,7 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
     if (p.section == 1) {
         return @[@"floatCapacity", @"floatSwipe"][p.row];
     }
-    if (p.section == 2) {
+    if (p.section == 2 && p.row == 0) {
         return @"momentsForward";
     }
     return nil;
@@ -305,6 +309,19 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
     if (p.section == 3) {
         c.textLabel.text = @"诊断与版本";
         c.detailTextLabel.text = available ? WCFZ_VERSION_LABEL : @"读取异常";
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return c;
+    }
+
+    if (p.section == 2 && p.row == 1) {
+        c.textLabel.text = @"自动转圈";
+        c.accessoryView = WCFZNativeSwitch(MFIsAutoForwardEnabled(), @"autoForward", YES, self, @selector(toggleAutoForward:));
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        return c;
+    }
+    if (p.section == 2 && p.row == 2) {
+        c.textLabel.text = @"跟转好友";
+        c.detailTextLabel.text = MFAutoForwardTargetSummary();
         c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return c;
     }
@@ -341,8 +358,18 @@ static UISwitch *WCFZNativeSwitch(BOOL on, NSString *key, BOOL enabled, id targe
     [self.tableView reloadData];
 }
 
+- (void)toggleAutoForward:(UISwitch *)sw {
+    MFSetAutoForwardEnabled(sw.on);
+    MFAutoForwardRefreshSchedule();
+    [self.tableView reloadData];
+}
+
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)p {
     [tv deselectRowAtIndexPath:p animated:YES];
+    if (p.section == 2 && p.row == 2) {
+        [self.navigationController pushViewController:MFCreateAutoForwardTargetsViewController() animated:YES];
+        return;
+    }
     if (p.section == 3) {
         [self.navigationController pushViewController:[WCFZDiagnosticsPanel new] animated:YES];
         return;

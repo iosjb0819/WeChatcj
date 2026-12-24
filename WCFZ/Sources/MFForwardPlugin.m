@@ -1,5 +1,6 @@
 #import "MFForwardPlugin.h"
 #import "MFDataExtractor.h"
+#import "MFAutoForwardStore.h"
 #import "WCFZVersion.h"
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -767,15 +768,27 @@ static UIButton * _Nullable MFFindPublishButtonInView(UIView * _Nullable root) {
     return nil;
 }
 
-static void MFExecuteDirectPublish(UIViewController *composeVC) {
+static void MFExecuteDirectPublishInternal(UIViewController *composeVC,
+                                           BOOL isAutoForward,
+                                           NSString * _Nullable successToast,
+                                           void (^ _Nullable completion)(BOOL succeeded)) {
     if (!composeVC) {
         gMFPresentingCompose = NO;
-        MFShowFloatingToast(@"发表失败，未获取到内容");
+        if (!isAutoForward) {
+            MFShowFloatingToast(@"发表失败，未获取到内容");
+        }
+        if (completion) completion(NO);
         return;
     }
     UIWindow *win = MFKeyWindow();
     if (!win) {
-        MFPresentNativeCompose(composeVC);
+        if (isAutoForward) {
+            gMFPresentingCompose = NO;
+            if (completion) completion(NO);
+        } else {
+            MFPresentNativeCompose(composeVC);
+            if (completion) completion(NO);
+        }
         return;
     }
 
@@ -815,7 +828,7 @@ static void MFExecuteDirectPublish(UIViewController *composeVC) {
                 @try {
                     [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
                     fired = YES;
-                    MFDiagnosticLog(@"DirectPublish fired customView button(%@) wasEnabled=%d", btn.currentTitle ?: @"", wasEnabled ? 1 : 0);
+                    MFDiagnosticLog(@"DirectPublish fired customView button(%@) wasEnabled=%d auto=%d", btn.currentTitle ?: @"", wasEnabled ? 1 : 0, isAutoForward ? 1 : 0);
                 } @catch (__unused NSException *e) {}
             }
         }
@@ -823,9 +836,10 @@ static void MFExecuteDirectPublish(UIViewController *composeVC) {
             @try {
                 ((void (*)(id, SEL, id))objc_msgSend)(rItem.target, rItem.action, rItem);
                 fired = YES;
-                MFDiagnosticLog(@"DirectPublish fired rightBarItem %@:%@",
+                MFDiagnosticLog(@"DirectPublish fired rightBarItem %@:%@ auto=%d",
                                 NSStringFromClass(object_getClass(rItem.target)),
-                                NSStringFromSelector(rItem.action));
+                                NSStringFromSelector(rItem.action),
+                                isAutoForward ? 1 : 0);
             } @catch (__unused NSException *e) {}
         }
         if (!fired) {
@@ -844,7 +858,7 @@ static void MFExecuteDirectPublish(UIViewController *composeVC) {
                         fired = YES;
                     }
                     if (fired) {
-                        MFDiagnosticLog(@"DirectPublish fired selector %@ on %@", selName, NSStringFromClass(composeVC.class));
+                        MFDiagnosticLog(@"DirectPublish fired selector %@ on %@ auto=%d", selName, NSStringFromClass(composeVC.class), isAutoForward ? 1 : 0);
                         break;
                     }
                 } @catch (__unused NSException *e) {}
@@ -853,16 +867,23 @@ static void MFExecuteDirectPublish(UIViewController *composeVC) {
 
         if (fired) {
             gMFPresentingCompose = NO;
-            MFShowFloatingToast(@"已静默发表到朋友圈");
+            MFShowFloatingToast(successToast.length > 0 ? successToast : @"已静默发表到朋友圈");
+            if (completion) completion(YES);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [hostNav.view removeFromSuperview];
                 [gMFActiveHiddenPublishHosts removeObject:hostNav];
             });
         } else {
-            MFDiagnosticLog(@"DirectPublish fallback: no publish action found on %@, opening compose VC", NSStringFromClass(composeVC.class));
+            MFDiagnosticLog(@"DirectPublish fallback: no publish action found on %@ auto=%d", NSStringFromClass(composeVC.class), isAutoForward ? 1 : 0);
             [hostNav.view removeFromSuperview];
             [gMFActiveHiddenPublishHosts removeObject:hostNav];
-            MFPresentNativeCompose(composeVC);
+            if (isAutoForward) {
+                gMFPresentingCompose = NO;
+                if (completion) completion(NO);
+            } else {
+                MFPresentNativeCompose(composeVC);
+                if (completion) completion(NO);
+            }
         }
     });
 }
@@ -1336,29 +1357,41 @@ static BOOL MFNeedsOnDemandDownload(MFForwardPayload *payload) {
     return NO;
 }
 
-static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPublish) {
-    if (!MFIsForwardEnabled() || gMFPresentingCompose) return NO;
+static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
+                                       BOOL directPublish,
+                                       BOOL isAutoForward,
+                                       NSString * _Nullable autoAuthorName,
+                                       void (^ _Nullable completion)(BOOL succeeded)) {
+    if ((!isAutoForward && !MFIsForwardEnabled()) || gMFPresentingCompose) {
+        if (completion) completion(NO);
+        return NO;
+    }
     id target = dataItem ?: gMFCurrentDataItem;
     MFForwardPayload *payload = MFExtractPayload(target);
     if (!payload || !payload.hasForwardableContent) {
-        MFDiagnosticLog(@"No forwardable payload extracted from %@ (rawType=%ld)",
+        MFDiagnosticLog(@"No forwardable payload extracted from %@ (rawType=%ld auto=%d)",
                         target ? NSStringFromClass(object_getClass(target)) : @"nil",
-                        payload ? (long)payload.rawContentType : -1L);
-        MFShowBriefNotice(@"未获取到可转发的朋友圈内容");
+                        payload ? (long)payload.rawContentType : -1L,
+                        isAutoForward ? 1 : 0);
+        if (!isAutoForward) {
+            MFShowBriefNotice(@"未获取到可转发的朋友圈内容");
+        }
+        if (completion) completion(NO);
         return NO;
     }
 
     gMFPresentingCompose = YES;
-    MFDiagnosticLog(@"Forwarding kind=%@ rawType=%ld media=%lu directPublish=%d",
+    MFDiagnosticLog(@"Forwarding kind=%@ rawType=%ld media=%lu directPublish=%d auto=%d",
                     payload.kindDisplayName,
                     (long)payload.rawContentType,
                     (unsigned long)payload.mediaAssets.count,
-                    directPublish ? 1 : 0);
+                    directPublish ? 1 : 0,
+                    isAutoForward ? 1 : 0);
 
     BOOL needWait = MFNeedsOnDemandDownload(payload);
     MFDownloadCancelToken *cancelToken = [[MFDownloadCancelToken alloc] init];
     __block UIAlertController *loadingAlert = nil;
-    if (needWait) {
+    if (needWait && !isAutoForward) {
         if (directPublish) {
             MFShowFloatingToast(@"正在后台准备素材并发表…");
         } else {
@@ -1523,6 +1556,7 @@ static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPubl
             void (^finish)(void) = ^{
                 if (cancelToken.cancelled) {
                     gMFPresentingCompose = NO;
+                    if (completion) completion(NO);
                     return;
                 }
                 BOOL expectsMedia = (payload.kind == MFContentKindVideo ||
@@ -1531,20 +1565,30 @@ static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPubl
                 BOOL hasMedia = (preparedImages.count > 0 || preparedVideoPath.length > 0);
                 if (expectsMedia && !hasMedia) {
                     gMFPresentingCompose = NO;
-                    if (directPublish) {
-                        MFShowFloatingToast(@"素材尚未加载，请先点开后再发表");
-                    } else {
-                        MFShowBriefNotice(@"素材尚未加载，请先点开图片或视频后再转发");
+                    if (!isAutoForward) {
+                        if (directPublish) {
+                            MFShowFloatingToast(@"素材尚未加载，请先点开后再发表");
+                        } else {
+                            MFShowBriefNotice(@"素材尚未加载，请先点开图片或视频后再转发");
+                        }
                     }
+                    if (completion) completion(NO);
                     return;
                 }
                 UIViewController *composeVC = MFCreateNativeCommitVC(payload,
                                                                      preparedImages.count > 0 ? preparedImages : nil,
                                                                      preparedVideoPath);
                 if (directPublish) {
-                    MFExecuteDirectPublish(composeVC);
+                    NSString *toast = nil;
+                    if (isAutoForward) {
+                        toast = autoAuthorName.length > 0
+                            ? [NSString stringWithFormat:@"自动转圈：已发表「%@」的动态", autoAuthorName]
+                            : @"自动转圈：已发表新动态";
+                    }
+                    MFExecuteDirectPublishInternal(composeVC, isAutoForward, toast, completion);
                 } else {
                     MFPresentNativeCompose(composeVC);
+                    if (completion) completion(YES);
                 }
             };
             if (loadingAlert && loadingAlert.presentingViewController) {
@@ -1556,6 +1600,10 @@ static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPubl
     });
 
     return YES;
+}
+
+static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPublish) {
+    return MFStartForwardFlowInternal(dataItem, directPublish, NO, nil, nil);
 }
 
 BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
@@ -1881,6 +1929,8 @@ static BOOL MFSwizzleInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *origOut
 
 #pragma mark - Context Tracking & Operate Pill Hooks
 
+static void MFAutoForwardInspectLiveDataItem(id _Nullable dataItem);
+
 static BOOL MFSwizzleSetDataItemOnClass(Class cls) {
     if (!cls) return NO;
     SEL sel = NSSelectorFromString(@"setDataItem:");
@@ -1897,6 +1947,9 @@ static BOOL MFSwizzleSetDataItemOnClass(Class cls) {
     IMP newIMP = imp_implementationWithBlock(^(id selfObj, id dataItem) {
         ((void (*)(id, SEL, id))oldIMP)(selfObj, sel, dataItem);
         MFRecordActiveContext(selfObj, dataItem);
+        if (dataItem) {
+            MFAutoForwardInspectLiveDataItem(dataItem);
+        }
     });
     class_replaceMethod(cls, sel, newIMP, method_getTypeEncoding(m));
     return YES;
@@ -1946,9 +1999,912 @@ static void MFHook_DetailViewDidAppear(id self, SEL cmd, BOOL animated) {
     MFRecordActiveContext(self, item);
 }
 
+#pragma mark - Auto-Forward: Native Contact Picker & Foreground Scheduler
+
+static UIColor *MFAutoForwardWeChatColor(NSString *name, UIColor *fallback) {
+    id color = MFSafeValue(NSClassFromString(@"WCColor"), name);
+    return [color isKindOfClass:UIColor.class] ? (UIColor *)color : fallback;
+}
+
+static UIColor *MFAutoForwardWeChatGreen(void) {
+    return [UIColor colorWithRed:7.0 / 255.0 green:193.0 / 255.0 blue:96.0 / 255.0 alpha:1.0];
+}
+
+static void MFSafeSetIntegerArg(id obj, NSString *selectorName, NSInteger value) {
+    if (!obj || selectorName.length == 0) return;
+    SEL sel = NSSelectorFromString(selectorName);
+    @try {
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3) return;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a) return;
+        switch (a[0]) {
+            case 'B':
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, value != 0);
+                break;
+            case 'c':
+                ((void (*)(id, SEL, signed char))objc_msgSend)(obj, sel, (signed char)value);
+                break;
+            case 'C':
+                ((void (*)(id, SEL, unsigned char))objc_msgSend)(obj, sel, (unsigned char)value);
+                break;
+            case 'i':
+                ((void (*)(id, SEL, int))objc_msgSend)(obj, sel, (int)value);
+                break;
+            case 'I':
+                ((void (*)(id, SEL, unsigned int))objc_msgSend)(obj, sel, (unsigned int)value);
+                break;
+            case 'q':
+                ((void (*)(id, SEL, long long))objc_msgSend)(obj, sel, (long long)value);
+                break;
+            case 'Q':
+                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel, (unsigned long long)value);
+                break;
+            default:
+                break;
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static NSString * _Nullable MFContactUsername(id _Nullable contact) {
+    if (!contact) return nil;
+    for (NSString *sel in @[@"m_nsUsrName", @"nsUsrName", @"userName", @"username"]) {
+        NSString *u = MFSafeString(contact, sel);
+        if (u.length > 0) return u;
+    }
+    return nil;
+}
+
+static NSString *MFContactDisplayName(id _Nullable contact, NSString *fallbackUsername) {
+    if (!contact) return fallbackUsername;
+    for (NSString *sel in @[@"getContactDisplayName", @"m_nsRemark", @"m_nsNickName", @"nickName", @"displayName"]) {
+        NSString *n = MFSafeString(contact, sel);
+        if (n.length > 0) return n;
+    }
+    return fallbackUsername;
+}
+
+static NSString * _Nullable MFGetSelfUsername(void) {
+    id contactMgr = MFGetMMService(@"CContactMgr");
+    if (!contactMgr) return nil;
+    id selfContact = MFSafeValue(contactMgr, @"getSelfContact");
+    return MFContactUsername(selfContact);
+}
+
+static BOOL MFIsSelectableFriendUsername(NSString * _Nullable username, NSString * _Nullable selfUsername) {
+    if (username.length == 0) return NO;
+    if (selfUsername.length > 0 && [username isEqualToString:selfUsername]) return NO;
+    if ([username hasSuffix:@"@chatroom"] ||
+        [username hasSuffix:@"@im.chatroom"] ||
+        [username hasSuffix:@"@openim"] ||
+        [username hasSuffix:@"@app"] ||
+        [username hasPrefix:@"gh_"] ||
+        [username hasPrefix:@"fake_"]) {
+        return NO;
+    }
+    static NSSet<NSString *> *systemAccounts = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        systemAccounts = [NSSet setWithArray:@[
+            @"weixin", @"filehelper", @"fmessage", @"medianote", @"newsapp",
+            @"qmessage", @"tmessage", @"floatbottle", @"shakeapp", @"lbsapp",
+            @"masssendapp", @"feedsapp", @"voipapp", @"officialaccounts",
+            @"notification_messages", @"mphelper", @"qmail", @"qqmail",
+            @"weibo", @"qqsync", @"brandservice", @"wechat"
+        ]];
+    });
+    if ([systemAccounts containsObject:username.lowercaseString]) return NO;
+    return YES;
+}
+
+static NSDictionary<NSString *, NSString *> * _Nullable MFContactDictFromObject(id _Nullable contact, NSString * _Nullable selfUsername) {
+    NSString *u = MFContactUsername(contact);
+    if (!MFIsSelectableFriendUsername(u, selfUsername)) return nil;
+    NSString *name = MFContactDisplayName(contact, u);
+    return @{@"username": u, @"displayName": name ?: u};
+}
+
+static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(void) {
+    id contactMgr = MFGetMMService(@"CContactMgr");
+    if (!contactMgr) return @[];
+    NSString *selfUsername = MFGetSelfUsername();
+
+    NSArray *rawContacts = nil;
+    SEL listSel = NSSelectorFromString(@"getContactList:contactType:");
+    @try {
+        NSMethodSignature *sig = [contactMgr methodSignatureForSelector:listSel];
+        if (sig && sig.numberOfArguments == 4 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+            const char *a1 = [sig getArgumentTypeAtIndex:2];
+            id res = nil;
+            if (a1 && (a1[0] == 'I' || a1[0] == 'i')) {
+                res = ((id (*)(id, SEL, unsigned int, unsigned int))objc_msgSend)(contactMgr, listSel, 1, 0);
+            } else {
+                res = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(contactMgr, listSel, 1, 0);
+            }
+            if ([res isKindOfClass:NSArray.class]) rawContacts = (NSArray *)res;
+        }
+    } @catch (__unused NSException *e) {}
+
+    if (rawContacts.count == 0) {
+        for (NSString *selName in @[@"getAllContacts", @"getAllFriendContacts"]) {
+            id res = MFSafeValue(contactMgr, selName);
+            if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
+                rawContacts = (NSArray *)res;
+                break;
+            }
+        }
+    }
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id c in rawContacts) {
+        NSDictionary<NSString *, NSString *> *dict = MFContactDictFromObject(c, selfUsername);
+        if (!dict) continue;
+        NSString *u = dict[@"username"];
+        if ([seen containsObject:u]) continue;
+        [seen addObject:u];
+        [result addObject:dict];
+    }
+
+    [result sortUsingComparator:^NSComparisonResult(NSDictionary<NSString *, NSString *> *a, NSDictionary<NSString *, NSString *> *b) {
+        return [a[@"displayName"] localizedStandardCompare:b[@"displayName"]];
+    }];
+    return result;
+}
+
+#pragma mark - Fallback Searchable Contact Picker (Used Only If Native Picker Unavailable)
+
+@interface MFFallbackContactPickerViewController : UITableViewController <UISearchResultsUpdating>
+@property (nonatomic, copy) void (^onConfirm)(NSArray<NSDictionary<NSString *, NSString *> *> *selected);
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *allFriends;
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *filteredFriends;
+@property (nonatomic, strong) NSMutableSet<NSString *> *selectedUsernames;
+@property (nonatomic, strong) UISearchController *searchController;
+@end
+
+@implementation MFFallbackContactPickerViewController
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _selectedUsernames = [NSMutableSet set];
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"选择微信好友";
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.tableView.backgroundColor = MFAutoForwardWeChatColor(@"backgroundColor", UIColor.systemGroupedBackgroundColor);
+    self.tableView.separatorColor = MFAutoForwardWeChatColor(@"seperatorColor", UIColor.separatorColor);
+
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"取消"
+                                                                             style:UIBarButtonItemStylePlain
+                                                                            target:self
+                                                                            action:@selector(onCancel)];
+    UIBarButtonItem *doneBtn = [[UIBarButtonItem alloc] initWithTitle:@"完成"
+                                                                style:UIBarButtonItemStyleDone
+                                                               target:self
+                                                               action:@selector(onDone)];
+    doneBtn.tintColor = MFAutoForwardWeChatGreen();
+    self.navigationItem.rightBarButtonItem = doneBtn;
+
+    self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    self.searchController.searchResultsUpdater = self;
+    self.searchController.obscuresBackgroundDuringPresentation = NO;
+    self.searchController.searchBar.placeholder = @"搜索好友昵称或备注";
+    self.navigationItem.searchController = self.searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+
+    for (NSDictionary<NSString *, NSString *> *t in MFAutoForwardTargets()) {
+        NSString *u = t[@"username"];
+        if (u.length > 0) [self.selectedUsernames addObject:u];
+    }
+    self.allFriends = MFLoadAllWeChatFriends();
+    self.filteredFriends = self.allFriends;
+}
+
+- (void)onCancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onDone {
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *picked = [NSMutableArray array];
+    for (NSDictionary<NSString *, NSString *> *f in self.allFriends) {
+        if ([self.selectedUsernames containsObject:f[@"username"]]) {
+            [picked addObject:f];
+        }
+    }
+    void (^cb)(NSArray<NSDictionary<NSString *, NSString *> *> *) = self.onConfirm;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) cb(picked);
+    }];
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    NSString *kw = [searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (kw.length == 0) {
+        self.filteredFriends = self.allFriends;
+    } else {
+        NSMutableArray *hits = [NSMutableArray array];
+        for (NSDictionary<NSString *, NSString *> *f in self.allFriends) {
+            if ([f[@"displayName"] localizedCaseInsensitiveContainsString:kw] ||
+                [f[@"username"] localizedCaseInsensitiveContainsString:kw]) {
+                [hits addObject:f];
+            }
+        }
+        self.filteredFriends = hits;
+    }
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.filteredFriends.count > 0 ? (NSInteger)self.filteredFriends.count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
+    if (self.filteredFriends.count == 0) {
+        cell.textLabel.text = self.allFriends.count == 0 ? @"未读取到微信好友列表" : @"无匹配好友";
+        cell.textLabel.textColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    NSDictionary<NSString *, NSString *> *f = self.filteredFriends[(NSUInteger)indexPath.row];
+    cell.textLabel.text = f[@"displayName"];
+    cell.textLabel.textColor = MFAutoForwardWeChatColor(@"labelColor", UIColor.labelColor);
+    BOOL selected = [self.selectedUsernames containsObject:f[@"username"]];
+    cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.tintColor = MFAutoForwardWeChatGreen();
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (self.filteredFriends.count == 0) return;
+    NSDictionary<NSString *, NSString *> *f = self.filteredFriends[(NSUInteger)indexPath.row];
+    NSString *u = f[@"username"];
+    if ([self.selectedUsernames containsObject:u]) {
+        [self.selectedUsernames removeObject:u];
+    } else {
+        [self.selectedUsernames addObject:u];
+    }
+    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+@end
+
+#pragma mark - Watched Friends Management Page (Native WeChat Picker + List)
+
+@interface MFAutoForwardTargetsViewController : UITableViewController
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *targets;
+@property (nonatomic, weak) UIViewController *activeNativePicker;
+@end
+
+@implementation MFAutoForwardTargetsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)applyTheme {
+    self.tableView.backgroundColor = MFAutoForwardWeChatColor(@"backgroundColor", UIColor.systemGroupedBackgroundColor);
+    self.tableView.separatorColor = MFAutoForwardWeChatColor(@"seperatorColor", UIColor.separatorColor);
+}
+
+- (void)reloadTargets {
+    self.targets = MFAutoForwardTargets();
+    if (self.targets.count > 0) {
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"清空"
+                                                                                  style:UIBarButtonItemStylePlain
+                                                                                 target:self
+                                                                                 action:@selector(onClearAll)];
+    } else {
+        self.navigationItem.rightBarButtonItem = nil;
+    }
+    [self.tableView reloadData];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"跟转好友";
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 50;
+    [self applyTheme];
+    [self reloadTargets];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTheme];
+    [self reloadTargets];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (self.isViewLoaded && [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        [self applyTheme];
+        [self.tableView reloadData];
+    }
+}
+
+- (void)onClearAll {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清空跟转好友"
+                                                                   message:@"清空后将停止自动转发这些好友的新动态。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        MFSetAutoForwardTargets(@[]);
+        MFAutoForwardRefreshSchedule();
+        [self reloadTargets];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)presentNativeWeChatContactPicker {
+    Class pickerCls = NSClassFromString(@"MultiSelectContactsViewController");
+    UIViewController *pickerVC = nil;
+    if (pickerCls && [pickerCls isSubclassOfClass:UIViewController.class]) {
+        @try {
+            pickerVC = [[pickerCls alloc] init];
+        } @catch (__unused NSException *e) {
+            pickerVC = nil;
+        }
+    }
+
+    if (pickerVC) {
+        MFSafeSetValue(pickerVC, @"setM_delegate:", self);
+        MFSafeSetValue(pickerVC, @"setDelegate:", self);
+        MFSafeSetIntegerArg(pickerVC, @"setM_uiScene:", 0);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bShowRadarCreateRoom:", 0);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bMultiSelect:", 1);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bKeepCurViewAfterSelect:", 0);
+
+        UIViewController *nav = nil;
+        Class mmNavCls = NSClassFromString(@"MMUINavigationController");
+        if (mmNavCls && [mmNavCls isSubclassOfClass:UINavigationController.class]) {
+            nav = [[mmNavCls alloc] initWithRootViewController:pickerVC];
+        } else {
+            nav = [[UINavigationController alloc] initWithRootViewController:pickerVC];
+        }
+        nav.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.activeNativePicker = nav;
+        MFDiagnosticLog(@"AutoForward presenting native MultiSelectContactsViewController");
+        [self presentViewController:nav animated:YES completion:nil];
+        return;
+    }
+
+    MFDiagnosticLog(@"AutoForward MultiSelectContactsViewController unavailable, using fallback contact picker");
+    MFFallbackContactPickerViewController *fallback = [[MFFallbackContactPickerViewController alloc] init];
+    __weak typeof(self) weakSelf = self;
+    fallback.onConfirm = ^(NSArray<NSDictionary<NSString *, NSString *> *> *selected) {
+        MFSetAutoForwardTargets(selected);
+        MFAutoForwardRefreshSchedule();
+        [weakSelf reloadTargets];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:fallback];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)handleNativePickedContacts:(NSArray * _Nullable)contacts {
+    NSString *selfUsername = MFGetSelfUsername();
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *picked = [NSMutableArray array];
+    for (id obj in contacts) {
+        NSDictionary<NSString *, NSString *> *dict = MFContactDictFromObject(obj, selfUsername);
+        if (dict) [picked addObject:dict];
+    }
+    if (picked.count > 0) {
+        MFAutoForwardAddTargets(picked);
+        MFAutoForwardRefreshSchedule();
+        MFDiagnosticLog(@"AutoForward added %lu friend(s) from native picker (total=%lu)",
+                        (unsigned long)picked.count,
+                        (unsigned long)MFAutoForwardTargets().count);
+    }
+    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
+    if (presented) {
+        [presented dismissViewControllerAnimated:YES completion:^{
+            [self reloadTargets];
+        }];
+    } else {
+        [self reloadTargets];
+    }
+}
+
+// Native MultiSelectContactsViewControllerDelegate callbacks
+- (void)onMultiSelectContactReturn:(NSArray *)contacts {
+    [self handleNativePickedContacts:contacts];
+}
+
+- (void)onMultiSelectContactReturn:(NSArray *)contacts selectContactFromGroup:(__unused id)group type:(__unused unsigned int)type {
+    [self handleNativePickedContacts:contacts];
+}
+
+- (void)onMultiSelectContactCancelForSns {
+    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
+    [presented dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onMultiSelectContactViewControllerCancel {
+    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
+    [presented dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 1;
+    return self.targets.count > 0 ? (NSInteger)self.targets.count : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 1) {
+        return self.targets.count > 0
+            ? [NSString stringWithFormat:@"已选好友（%lu 人）", (unsigned long)self.targets.count]
+            : @"已选好友";
+    }
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 1) {
+        return @"开启“自动转圈”后，微信在前台会自动检测这些好友新发的朋友圈（图文、视频、纯文字、链接与视频号）并静默发表，不会重复转发历史动态。左滑好友可移除。";
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    cell.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
+    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+
+    if (indexPath.section == 0) {
+        cell.textLabel.text = @"选择微信好友";
+        cell.textLabel.textColor = MFAutoForwardWeChatGreen();
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    if (self.targets.count == 0) {
+        cell.textLabel.text = @"暂未选择好友";
+        cell.textLabel.textColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    NSDictionary<NSString *, NSString *> *target = self.targets[(NSUInteger)indexPath.row];
+    cell.textLabel.text = target[@"displayName"] ?: target[@"username"];
+    cell.textLabel.textColor = MFAutoForwardWeChatColor(@"labelColor", UIColor.labelColor);
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row == 0) {
+        [self presentNativeWeChatContactPicker];
+    }
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section == 1 && self.targets.count > 0;
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == 1 && (NSUInteger)indexPath.row < self.targets.count) {
+        NSString *u = self.targets[(NSUInteger)indexPath.row][@"username"];
+        if (u.length > 0) {
+            MFAutoForwardRemoveTargetUsername(u);
+            MFAutoForwardRefreshSchedule();
+            [self reloadTargets];
+        }
+    }
+}
+
+@end
+
+UIViewController *MFCreateAutoForwardTargetsViewController(void) {
+    return [[MFAutoForwardTargetsViewController alloc] init];
+}
+
+#pragma mark - Auto-Forward Foreground Periodic Scheduler (Option B)
+
+static const NSTimeInterval kMFAutoForwardPollInterval = 60.0;
+static const NSTimeInterval kMFAutoForwardCooldownInterval = 15.0;
+static const NSTimeInterval kMFAutoForwardBusyRetryInterval = 5.0;
+
+static NSString *MFExtractItemIDFromDataItem(id dataItem) {
+    for (NSString *sel in @[@"tid", @"m_tid", @"itemID", @"m_nsTid"]) {
+        NSString *v = MFSafeString(dataItem, sel);
+        if (v.length > 0) return v;
+    }
+    return @"";
+}
+
+static NSString *MFExtractAuthorFromDataItem(id dataItem) {
+    for (NSString *sel in @[@"username", @"m_nsUsername", @"nsUsername", @"userName", @"m_nsUsrName"]) {
+        NSString *v = MFSafeString(dataItem, sel);
+        if (v.length > 0) return v;
+    }
+    return @"";
+}
+
+static NSTimeInterval MFExtractCreateTimeFromDataItem(id dataItem) {
+    for (NSString *sel in @[@"createtime", @"createTime", @"m_createtime", @"m_uiCreateTime"]) {
+        NSInteger v = MFSafeInteger(dataItem, sel, 0);
+        if (v > 0) return (NSTimeInterval)v;
+    }
+    return 0;
+}
+
+static BOOL MFInvokeNoArgRefreshSelector(id target, NSString *selName) {
+    if (!target || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2) return NO;
+        const char *ret = sig.methodReturnType;
+        if (!ret) return NO;
+        if (ret[0] == 'v') {
+            ((void (*)(id, SEL))objc_msgSend)(target, sel);
+            return YES;
+        } else if (ret[0] == 'B' || ret[0] == 'c' || ret[0] == 'i' || ret[0] == 'I' || ret[0] == 'q' || ret[0] == 'Q') {
+            (void)((long long (*)(id, SEL))objc_msgSend)(target, sel);
+            return YES;
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static NSInteger MFInvokeCountSelector(id target, NSString *selName) {
+    if (!target || selName.length == 0) return -1;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2 || !sig.methodReturnType) return -1;
+        char r = sig.methodReturnType[0];
+        if (r == 'q' || r == 'l') return (NSInteger)((long long (*)(id, SEL))objc_msgSend)(target, sel);
+        if (r == 'Q' || r == 'L') return (NSInteger)((unsigned long long (*)(id, SEL))objc_msgSend)(target, sel);
+        if (r == 'i') return (NSInteger)((int (*)(id, SEL))objc_msgSend)(target, sel);
+        if (r == 'I') return (NSInteger)((unsigned int (*)(id, SEL))objc_msgSend)(target, sel);
+    } @catch (__unused NSException *e) {}
+    return -1;
+}
+
+static id _Nullable MFInvokeItemAtIndexSelector(id target, NSString *selName, NSUInteger idx) {
+    if (!target || selName.length == 0) return nil;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3 || !sig.methodReturnType || sig.methodReturnType[0] != '@') return nil;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a) return nil;
+        if (a[0] == 'i') return ((id (*)(id, SEL, int))objc_msgSend)(target, sel, (int)idx);
+        if (a[0] == 'I') return ((id (*)(id, SEL, unsigned int))objc_msgSend)(target, sel, (unsigned int)idx);
+        return ((id (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel, idx);
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
+    static BOOL logged = NO;
+    if (logged) return;
+    logged = YES;
+    Class cls = facade ? object_getClass(facade) : NSClassFromString(@"WCFacade");
+    if (!cls) return;
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    Class cur = cls;
+    while (cur && cur != NSObject.class && hits.count < 30) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cur, &count);
+        for (unsigned int i = 0; i < count && hits.count < 30; i++) {
+            const char *name = sel_getName(method_getName(methods[i]));
+            if (!name) continue;
+            if (strstr(name, "Timeline") || strstr(name, "DataItem") || strstr(name, "timeline")) {
+                NSString *s = [NSString stringWithUTF8String:name];
+                if (s && ![hits containsObject:s]) [hits addObject:s];
+            }
+        }
+        if (methods) free(methods);
+        cur = class_getSuperclass(cur);
+    }
+    MFDiagnosticLog(@"AutoForward WCFacade timeline selectors: %@", [hits componentsJoinedByString:@", "]);
+}
+
+@interface MFAutoForwardScheduler : NSObject
+@property (nonatomic, strong, nullable) NSTimer *pollTimer;
+@property (nonatomic, strong) NSMutableArray *pendingItems;
+@property (nonatomic, strong) NSMutableSet<NSString *> *queuedIDs;
+@property (nonatomic, assign) BOOL isProcessing;
+@property (nonatomic, assign) NSTimeInterval lastPublishAt;
+@property (nonatomic, assign) BOOL observersRegistered;
++ (instancetype)shared;
+- (void)refreshSchedule;
+- (void)inspectDataItem:(id _Nullable)dataItem;
+@end
+
+@implementation MFAutoForwardScheduler
+
++ (instancetype)shared {
+    static MFAutoForwardScheduler *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[self alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _pendingItems = [NSMutableArray array];
+        _queuedIDs = [NSMutableSet set];
+    }
+    return self;
+}
+
+- (void)ensureObservers {
+    if (self.observersRegistered) return;
+    self.observersRegistered = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onAppDidBecomeActive)
+                                               name:UIApplicationDidBecomeActiveNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onAppWillResignActive)
+                                               name:UIApplicationWillResignActiveNotification
+                                             object:nil];
+}
+
+- (void)stopTimer {
+    if (self.pollTimer) {
+        [self.pollTimer invalidate];
+        self.pollTimer = nil;
+    }
+}
+
+- (void)startTimerIfNeeded {
+    if (self.pollTimer) return;
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:kMFAutoForwardPollInterval
+                                                      target:self
+                                                    selector:@selector(onPollTimerFired)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    self.pollTimer.tolerance = 5.0;
+}
+
+- (void)refreshSchedule {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self ensureObservers];
+        BOOL active = MFIsAutoForwardEnabled() && MFAutoForwardTargets().count > 0;
+        if (!active) {
+            [self stopTimer];
+            [self.pendingItems removeAllObjects];
+            [self.queuedIDs removeAllObjects];
+            return;
+        }
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+            [self startTimerIfNeeded];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self triggerSilentTimelineRefreshAndScan];
+            });
+        }
+    });
+}
+
+- (void)onAppDidBecomeActive {
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) {
+        [self stopTimer];
+        return;
+    }
+    [self startTimerIfNeeded];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self triggerSilentTimelineRefreshAndScan];
+    });
+}
+
+- (void)onAppWillResignActive {
+    [self stopTimer];
+}
+
+- (void)onPollTimerFired {
+    [self triggerSilentTimelineRefreshAndScan];
+}
+
+- (void)triggerSilentTimelineRefreshAndScan {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) {
+        [self stopTimer];
+        return;
+    }
+
+    id facade = MFGetWCFacadeService();
+    if (facade) {
+        BOOL refreshed = NO;
+        for (NSString *sel in @[@"updateTimelineHead", @"updateTimelineHeadWithFirstPage", @"getTimelineHead", @"refreshTimelineHead"]) {
+            if (MFInvokeNoArgRefreshSelector(facade, sel)) {
+                refreshed = YES;
+                break;
+            }
+        }
+        if (!refreshed) {
+            MFLogTimelineDiscoveryOnce(facade);
+        }
+    }
+
+    [self scanCachedTimelineItems];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self scanCachedTimelineItems];
+    });
+}
+
+- (void)scanCachedTimelineItems {
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
+    id facade = MFGetWCFacadeService();
+    if (!facade) return;
+
+    NSInteger count = MFInvokeCountSelector(facade, @"getTimelineDataItemCount");
+    if (count < 0) count = MFInvokeCountSelector(facade, @"countOfDataItem");
+    if (count > 0) {
+        NSUInteger limit = (NSUInteger)MIN(count, 40);
+        for (NSUInteger i = 0; i < limit; i++) {
+            id item = MFInvokeItemAtIndexSelector(facade, @"getTimelineDataItemOfIndex:", i);
+            if (!item) item = MFInvokeItemAtIndexSelector(facade, @"getDataItemOfIndex:", i);
+            if (item) [self inspectDataItem:item];
+        }
+        return;
+    }
+
+    for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems"]) {
+        id res = MFSafeValue(facade, arrSel);
+        if ([res isKindOfClass:NSArray.class]) {
+            NSArray *items = (NSArray *)res;
+            NSUInteger limit = MIN(items.count, (NSUInteger)40);
+            for (NSUInteger i = 0; i < limit; i++) {
+                [self inspectDataItem:items[i]];
+            }
+            return;
+        }
+    }
+
+    MFLogTimelineDiscoveryOnce(facade);
+}
+
+- (void)inspectDataItem:(id _Nullable)dataItem {
+    if (!dataItem || !MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
+    NSString *itemID = MFExtractItemIDFromDataItem(dataItem);
+    NSString *author = MFExtractAuthorFromDataItem(dataItem);
+    if (itemID.length == 0 || author.length == 0) return;
+    if ([self.queuedIDs containsObject:itemID]) return;
+
+    NSTimeInterval createTime = MFExtractCreateTimeFromDataItem(dataItem);
+    NSString *selfUsername = MFGetSelfUsername();
+    if (!MFAutoForwardShouldForwardItem(itemID, author, selfUsername, createTime)) return;
+
+    [self.queuedIDs addObject:itemID];
+    [self.pendingItems addObject:dataItem];
+    MFDiagnosticLog(@"AutoForward enqueued item=%@ author=%@ createTime=%.0f queue=%lu",
+                    itemID, author, createTime, (unsigned long)self.pendingItems.count);
+    [self processNextIfReady];
+}
+
+- (void)processNextIfReady {
+    if (self.isProcessing || self.pendingItems.count == 0) return;
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) {
+        [self.pendingItems removeAllObjects];
+        [self.queuedIDs removeAllObjects];
+        return;
+    }
+    if (gMFPresentingCompose) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMFAutoForwardBusyRetryInterval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self processNextIfReady];
+        });
+        return;
+    }
+
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (self.lastPublishAt > 0 && (now - self.lastPublishAt) < kMFAutoForwardCooldownInterval) {
+        NSTimeInterval delay = (kMFAutoForwardCooldownInterval - (now - self.lastPublishAt)) + 0.2;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self processNextIfReady];
+        });
+        return;
+    }
+
+    // Sort chronologically (oldest first) so multiple new posts publish in original order.
+    if (self.pendingItems.count > 1) {
+        [self.pendingItems sortUsingComparator:^NSComparisonResult(id a, id b) {
+            NSTimeInterval ta = MFExtractCreateTimeFromDataItem(a);
+            NSTimeInterval tb = MFExtractCreateTimeFromDataItem(b);
+            if (ta < tb) return NSOrderedAscending;
+            if (ta > tb) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    }
+
+    id dataItem = self.pendingItems.firstObject;
+    [self.pendingItems removeObjectAtIndex:0];
+    NSString *itemID = MFExtractItemIDFromDataItem(dataItem);
+    NSString *author = MFExtractAuthorFromDataItem(dataItem);
+    if (itemID.length == 0 || MFAutoForwardHasForwardedItemID(itemID)) {
+        if (itemID.length > 0) [self.queuedIDs removeObject:itemID];
+        [self processNextIfReady];
+        return;
+    }
+
+    NSString *authorName = MFAutoForwardDisplayNameForUsername(author) ?: author;
+    self.isProcessing = YES;
+    MFDiagnosticLog(@"AutoForward starting silent publish item=%@ author=%@", itemID, authorName);
+
+    __weak typeof(self) weakSelf = self;
+    BOOL started = MFStartForwardFlowInternal(dataItem, YES, YES, authorName, ^(BOOL succeeded) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (succeeded) {
+            MFAutoForwardMarkForwardedItemID(itemID);
+            strongSelf.lastPublishAt = NSDate.date.timeIntervalSince1970;
+            MFDiagnosticLog(@"AutoForward succeeded item=%@ author=%@", itemID, authorName);
+        } else {
+            MFDiagnosticLog(@"AutoForward failed item=%@ author=%@", itemID, authorName);
+        }
+        [strongSelf.queuedIDs removeObject:itemID];
+        strongSelf.isProcessing = NO;
+        if (strongSelf.pendingItems.count > 0) {
+            NSTimeInterval nextDelay = succeeded ? kMFAutoForwardCooldownInterval : kMFAutoForwardBusyRetryInterval;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(nextDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [strongSelf processNextIfReady];
+            });
+        }
+    });
+
+    if (!started) {
+        self.isProcessing = NO;
+        [self.queuedIDs removeObject:itemID];
+        if (self.pendingItems.count > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMFAutoForwardBusyRetryInterval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self processNextIfReady];
+            });
+        }
+    }
+}
+
+@end
+
+static void MFAutoForwardInspectLiveDataItem(id _Nullable dataItem) {
+    if (!dataItem) return;
+    if (NSThread.isMainThread) {
+        [[MFAutoForwardScheduler shared] inspectDataItem:dataItem];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[MFAutoForwardScheduler shared] inspectDataItem:dataItem];
+        });
+    }
+}
+
+void MFAutoForwardRefreshSchedule(void) {
+    [[MFAutoForwardScheduler shared] refreshSchedule];
+}
+
 #pragma mark - Install Entry Point
 
 void MFInstallMomentsForwardHooks(void) {
+    MFAutoForwardRefreshSchedule();
     if (gMFHooksInstalled) return;
     int installedCount = 0;
 

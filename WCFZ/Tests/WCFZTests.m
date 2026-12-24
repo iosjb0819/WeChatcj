@@ -4,6 +4,7 @@
 #import "WCFZRegistration.h"
 #import "FEHooks.h"
 #import "MFDataExtractor.h"
+#import "MFAutoForwardStore.h"
 #import "BSReadingHistory.h"
 #import "BSMotion.h"
 
@@ -262,6 +263,53 @@ static void TestChatMotionAndHistory(void) {
     Expect([h commitReturn:mark] && h.count == 0, @"Reading history commitReturn pops mark");
 }
 
+static void TestAutoForwardStore(void) {
+    NSString *suite = [NSString stringWithFormat:@"local.wcfz.test.%@", NSUUID.UUID.UUIDString];
+    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    MFAutoForwardSetDefaultsSuiteForTesting(ud);
+
+    Expect(!MFIsAutoForwardEnabled(), @"AutoForward disabled by default");
+    Expect([MFAutoForwardTargetSummary() isEqualToString:@"未选择"], @"Empty target summary");
+
+    MFAutoForwardAddTargets(@[
+        @{@"username": @"wxid_alice", @"displayName": @"Alice"},
+        @{@"username": @"wxid_bob", @"displayName": @"Bob"},
+        @{@"username": @"wxid_alice", @"displayName": @"Alice备注"}
+    ]);
+    Expect(MFAutoForwardTargets().count == 2, @"Targets deduplicated to 2");
+    Expect([MFAutoForwardDisplayNameForUsername(@"wxid_alice") isEqualToString:@"Alice备注"], @"Updated display name preserved");
+    Expect([MFAutoForwardTargetSummary() isEqualToString:@"Alice备注 等 2 人"], @"Summary shows 2 friends");
+
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    Expect(!MFAutoForwardShouldForwardItem(@"tid_1", @"wxid_alice", @"wxid_me", now + 10), @"Disabled toggle blocks forwarding");
+
+    MFSetAutoForwardEnabled(YES);
+    Expect(MFIsAutoForwardEnabled(), @"AutoForward enabled");
+    Expect(MFAutoForwardEnabledSince() > 0, @"EnabledSince recorded");
+
+    // Self post blocked
+    Expect(!MFAutoForwardShouldForwardItem(@"tid_self", @"wxid_me", @"wxid_me", now + 10), @"Self post rejected");
+    // Unwatched friend blocked
+    Expect(!MFAutoForwardShouldForwardItem(@"tid_other", @"wxid_charlie", @"wxid_me", now + 10), @"Unwatched friend rejected");
+    // Old post (before enabled/added) blocked
+    Expect(!MFAutoForwardShouldForwardItem(@"tid_old", @"wxid_alice", @"wxid_me", now - 3600), @"Old post rejected");
+    // New post from watched friend allowed
+    Expect(MFAutoForwardShouldForwardItem(@"tid_new", @"wxid_alice", @"wxid_me", now + 10), @"New watched post allowed");
+
+    // Deduplication
+    MFAutoForwardMarkForwardedItemID(@"tid_new");
+    Expect(MFAutoForwardHasForwardedItemID(@"tid_new"), @"Item marked forwarded");
+    Expect(!MFAutoForwardShouldForwardItem(@"tid_new", @"wxid_alice", @"wxid_me", now + 10), @"Duplicate item rejected");
+
+    // Remove target
+    MFAutoForwardRemoveTargetUsername(@"wxid_bob");
+    Expect(MFAutoForwardTargets().count == 1, @"Target removed");
+    Expect([MFAutoForwardTargetSummary() isEqualToString:@"Alice备注"], @"Single target summary shows name");
+
+    MFAutoForwardSetDefaultsSuiteForTesting(nil);
+    [ud removePersistentDomainForName:suite];
+}
+
 int main(void) {
     @autoreleasepool {
         TestSettings();
@@ -269,6 +317,7 @@ int main(void) {
         TestFloatDynamicToggle();
         TestMomentsExtractor();
         TestChatMotionAndHistory();
+        TestAutoForwardStore();
         printf("WCFZTests: %d passed, %d failed\n", gPassed, gFailed);
         return gFailed == 0 ? 0 : 1;
     }
