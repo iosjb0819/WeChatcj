@@ -659,13 +659,31 @@ static BOOL MFInvokeOneObjectArg(id target, NSString *selectorName, id arg) {
     }
 }
 
+static void MFPullDownloadToFront(id target, id mediaItem, NSInteger downloadType) {
+    if (!target || !mediaItem) return;
+    SEL sel = NSSelectorFromString(@"pullDownloadMediaToFront:downloadType:");
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 4) return;
+        const char *a1 = [sig getArgumentTypeAtIndex:2];
+        const char *a2 = [sig getArgumentTypeAtIndex:3];
+        if (!a1 || a1[0] != '@' || !a2) return;
+        char t2 = a2[0];
+        if (t2 == 'i' || t2 == 'I') {
+            ((void (*)(id, SEL, id, int))objc_msgSend)(target, sel, mediaItem, (int)downloadType);
+        } else {
+            ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(target, sel, mediaItem, downloadType);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
 static BOOL MFInvokeDownloadMediaWithType(id target, id mediaItem, NSInteger downloadType) {
     if (!target || !mediaItem) return NO;
     NSArray<NSString *> *sels = @[
-        @"addDownloadTask:downloadType:",
-        @"pullDownloadMediaToFront:downloadType:",
         @"forceDownloadMedia:downloadType:",
+        @"forceDownloadMediaWithProcessNotify:downloadType:",
         @"downloadMedia:downloadType:",
+        @"downloadMediaWithProcessNotify:downloadType:",
         @"beginDownloadMedia:downloadType:",
         @"forceDownloadImage:downloadType:",
         @"downloadImage:downloadType:",
@@ -687,7 +705,8 @@ static BOOL MFInvokeDownloadMediaWithType(id target, id mediaItem, NSInteger dow
             } else {
                 ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(target, sel, mediaItem, downloadType);
             }
-            MFDiagnosticLog(@"Download invoked %@ (type=%ld) on %@", selName, (long)downloadType, NSStringFromClass(object_getClass(target)));
+            MFPullDownloadToFront(target, mediaItem, downloadType);
+            MFDiagnosticLog(@"Download invoked %@ (type=%ld) + pullToFront on %@", selName, (long)downloadType, NSStringFromClass(object_getClass(target)));
             return YES;
         } @catch (__unused NSException *e) {}
     }
