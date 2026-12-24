@@ -196,7 +196,7 @@ static MFMediaAsset *MFExtractMediaAsset(id mediaItem) {
     asset.thumbURL = thumbURL;
 
     asset.localImagePath = MFFirstNonEmptyString(mediaItem, @[@"pathForImage", @"getPathForImage", @"pathForData", @"tmpPathForImage", @"localPath"]);
-    asset.localVideoPath = MFFirstNonEmptyString(mediaItem, @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath", @"livePhotoVideoPath"]);
+    asset.localVideoPath = MFFirstNonEmptyString(mediaItem, @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"videoPath", @"livePhotoVideoPath"]);
 
     NSInteger mType = MFSafeInteger(mediaItem, @"type", 0);
     asset.mediaType = mType;

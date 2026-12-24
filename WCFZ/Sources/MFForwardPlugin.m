@@ -748,12 +748,31 @@ static void MFLogDownloadDiscoveryOnce(id _Nullable facade, id _Nullable dlMgr, 
     }
 }
 
+@interface MFDownloadCancelToken : NSObject
+@property (atomic, assign) BOOL cancelled;
+@end
+@implementation MFDownloadCancelToken
+@end
+
+static unsigned long long MFResolveTempDownloadBytes(MFMediaAsset *asset) {
+    id raw = asset.rawItem;
+    if (!raw) return 0;
+    NSArray<NSString *> *sels = @[@"tmpPathForSightData", @"getTmpPathForSightData", @"pathForSightData", @"getPathForSightData"];
+    unsigned long long best = 0;
+    for (NSString *s in sels) {
+        NSString *p = MFSafeString(raw, s);
+        unsigned long long sz = MFValidLocalFileSize(p);
+        if (sz > best) best = sz;
+    }
+    return best;
+}
+
 static NSString * _Nullable MFResolveLiveLocalPath(MFMediaAsset *asset, BOOL isVideo) {
     if (isVideo) {
         if (MFValidLocalFileSize(asset.localVideoPath) > 1024) return asset.localVideoPath;
         id raw = asset.rawItem;
         if (raw) {
-            NSArray<NSString *> *sels = @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"tmpPathForSightData", @"videoPath"];
+            NSArray<NSString *> *sels = @[@"getPathForSightData", @"pathForSightData", @"pathForVideo", @"videoPath"];
             for (NSString *s in sels) {
                 NSString *p = MFSafeString(raw, s);
                 if (MFValidLocalFileSize(p) > 1024) return p;
@@ -910,6 +929,7 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                     (unsigned long)payload.mediaAssets.count);
 
     BOOL needWait = MFNeedsOnDemandDownload(payload);
+    MFDownloadCancelToken *cancelToken = [[MFDownloadCancelToken alloc] init];
     __block UIAlertController *loadingAlert = nil;
     if (needWait) {
         UIViewController *top = gMFCurrentMomentsVC ?: MFTopViewController(nil);
@@ -917,6 +937,11 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
             loadingAlert = [UIAlertController alertControllerWithTitle:nil
                                                                message:@"正在获取素材…"
                                                         preferredStyle:UIAlertControllerStyleAlert];
+            [loadingAlert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                             style:UIAlertActionStyleCancel
+                                                           handler:^(__unused UIAlertAction *action) {
+                cancelToken.cancelled = YES;
+            }]];
             [top presentViewController:loadingAlert animated:NO completion:nil];
         }
     }
@@ -927,15 +952,17 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
 
         if (payload.kind == MFContentKindImages || payload.kind == MFContentKindLivePhoto) {
             for (MFMediaAsset *asset in payload.mediaAssets) {
+                if (cancelToken.cancelled) break;
                 UIImage *img = MFGetCachedNativeImage(asset);
                 if (!img) {
                     if (MFTriggerOnDemandNativeDownload(asset, NO)) {
-                        for (int attempt = 0; attempt < 20 && !img; attempt++) {
+                        for (int attempt = 0; attempt < 48 && !img && !cancelToken.cancelled; attempt++) {
                             [NSThread sleepForTimeInterval:0.25];
                             img = MFGetCachedNativeImage(asset);
                         }
                     }
                 }
+                if (cancelToken.cancelled) break;
                 if (!img && asset.imageURL.length > 0) {
                     NSData *data = MFLoadDataForURLString(asset.imageURL);
                     if (data.length > 0) img = [UIImage imageWithData:data];
@@ -964,31 +991,64 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
             NSString *srcPath = MFResolveLiveLocalPath(first, YES);
             if (!srcPath && first) {
                 if (MFTriggerOnDemandNativeDownload(first, YES)) {
-                    for (int attempt = 0; attempt < 32 && !srcPath; attempt++) {
+                    BOOL triedFallbackType = NO;
+                    for (int attempt = 0; attempt < 120 && !srcPath && !cancelToken.cancelled; attempt++) {
                         [NSThread sleepForTimeInterval:0.25];
                         srcPath = MFResolveLiveLocalPath(first, YES);
+                        if (srcPath) break;
+
+                        unsigned long long tmpBytes = MFResolveTempDownloadBytes(first);
+                        if (!triedFallbackType && attempt == 12 && tmpBytes == 0) {
+                            triedFallbackType = YES;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                id facade = MFGetWCFacadeService();
+                                id dlMgr = MFGetWCDownloadMgr(facade);
+                                if (dlMgr && first.rawItem) {
+                                    MFInvokeDownloadMediaWithType(dlMgr, first.rawItem, 21);
+                                }
+                                MFLogDownloadDiscoveryOnce(facade, dlMgr, first.rawItem);
+                            });
+                        }
+                        if (loadingAlert && (attempt % 2 == 1)) {
+                            int elapsedSec = (attempt + 1) / 4;
+                            NSString *msg = tmpBytes > 0
+                                ? [NSString stringWithFormat:@"正在下载视频… %.1f MB", (double)tmpBytes / (1024.0 * 1024.0)]
+                                : (elapsedSec >= 2 ? [NSString stringWithFormat:@"正在获取素材… %d秒", elapsedSec] : @"正在获取素材…");
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (!cancelToken.cancelled && loadingAlert) {
+                                    loadingAlert.message = msg;
+                                }
+                            });
+                        }
                     }
                 }
             }
-            if (MFValidLocalFileSize(srcPath) > 1024) {
-                NSString *copyName = [NSString stringWithFormat:@"mf_copy_%@.mp4", NSUUID.UUID.UUIDString];
-                NSString *copyPath = [NSTemporaryDirectory() stringByAppendingPathComponent:copyName];
-                if ([NSFileManager.defaultManager copyItemAtPath:srcPath toPath:copyPath error:nil]) {
-                    preparedVideoPath = copyPath;
-                } else {
-                    preparedVideoPath = srcPath;
+            if (!cancelToken.cancelled) {
+                if (MFValidLocalFileSize(srcPath) > 1024) {
+                    NSString *copyName = [NSString stringWithFormat:@"mf_copy_%@.mp4", NSUUID.UUID.UUIDString];
+                    NSString *copyPath = [NSTemporaryDirectory() stringByAppendingPathComponent:copyName];
+                    if ([NSFileManager.defaultManager copyItemAtPath:srcPath toPath:copyPath error:nil]) {
+                        preparedVideoPath = copyPath;
+                    } else {
+                        preparedVideoPath = srcPath;
+                    }
+                } else if (first.videoURL.length > 0) {
+                    preparedVideoPath = MFDownloadToTempFile(first.videoURL, @"mp4");
                 }
-            } else if (first.videoURL.length > 0) {
-                preparedVideoPath = MFDownloadToTempFile(first.videoURL, @"mp4");
             }
-            MFDiagnosticLog(@"Prepared video path=%@ size=%llu url=%@",
+            MFDiagnosticLog(@"Prepared video path=%@ size=%llu url=%@ cancelled=%d",
                             preparedVideoPath.lastPathComponent ?: @"nil",
                             MFValidLocalFileSize(preparedVideoPath),
-                            first.videoURL.length > 0 ? @"YES" : @"NO");
+                            first.videoURL.length > 0 ? @"YES" : @"NO",
+                            cancelToken.cancelled ? 1 : 0);
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             void (^finish)(void) = ^{
+                if (cancelToken.cancelled) {
+                    gMFPresentingCompose = NO;
+                    return;
+                }
                 BOOL expectsMedia = (payload.kind == MFContentKindVideo ||
                                      payload.kind == MFContentKindImages ||
                                      payload.kind == MFContentKindLivePhoto);
