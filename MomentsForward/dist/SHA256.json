@@ -1,6 +1,6 @@
 {
-  "local.momentsforward_0.1.12-test_iphoneos-arm64.deb": "f1be8d9424a34879192550f4d42c59efa48eda4da23723f3bd3f027e73902798",
-  "MomentsForward.dylib": "cb14b40244cd4c735a906b063ef3a7bc5fcdf17f9a93571f72259137c49f233b",
-  "MomentsForward-source.zip": "e313a9dfb3d0fdc5ed08399d1a002f3c544145b607deadcf31d0d55f32217dab",
+  "local.momentsforward_0.1.18-test_iphoneos-arm64.deb": "dc5aa31ca671652866c812b7d91ef0257c67a11028ade872c7dae490de1070fb",
+  "MomentsForward.dylib": "821af904857a6ae50821487183b123b26a86267adfd308d08335a664afa6885e",
+  "MomentsForward-source.zip": "e006ee3e2acc5b4b2ac82bacea4aa0bd69046f3f383727be59deab820df85d01",
   "MomentsForward.plist": "0bb62d6c97476a81069503cf9804e94d6ebfdb77e48c0f2818056303cfb6f1b7"
 }
