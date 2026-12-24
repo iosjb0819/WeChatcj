@@ -376,6 +376,77 @@ static Class MFResolveCommitClass(BOOL preferForward) {
     return Nil;
 }
 
+static UITextView * _Nullable MFFindInnerUITextView(id obj) {
+    if (!obj) return nil;
+    if ([obj isKindOfClass:UITextView.class]) return (UITextView *)obj;
+    id inner = MFSafeValue(obj, @"textView") ?: MFSafeValue(obj, @"m_textView");
+    if ([inner isKindOfClass:UITextView.class]) return (UITextView *)inner;
+    if ([obj isKindOfClass:UIView.class]) {
+        for (UIView *sub in ((UIView *)obj).subviews) {
+            if ([sub isKindOfClass:UITextView.class]) return (UITextView *)sub;
+        }
+    }
+    return nil;
+}
+
+static void MFLogComposePublishProbeOnce(UIViewController *vc) {
+    static BOOL logged = NO;
+    if (logged || !vc) return;
+    logged = YES;
+
+    NSMutableArray<NSString *> *sels = [NSMutableArray array];
+    Class cur = vc.class;
+    while (cur && cur != UIViewController.class && sels.count < 40) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cur, &count);
+        for (unsigned int i = 0; i < count && sels.count < 40; i++) {
+            const char *name = sel_getName(method_getName(methods[i]));
+            if (!name) continue;
+            if (strstr(name, "Done") || strstr(name, "Send") || strstr(name, "Post") ||
+                strstr(name, "Commit") || strstr(name, "Publish") || strstr(name, "Finish") ||
+                strstr(name, "Right") || strstr(name, "TextViewDidChange") || strstr(name, "textViewDidChange") ||
+                strstr(name, "Height") || strstr(name, "Layout")) {
+                NSString *s = [NSString stringWithFormat:@"%s(%u)", name, method_getNumberOfArguments(methods[i])];
+                if (![sels containsObject:s]) [sels addObject:s];
+            }
+        }
+        if (methods) free(methods);
+        cur = class_getSuperclass(cur);
+    }
+    MFDiagnosticLog(@"ComposeProbe cls=%@ sels=[%@]", NSStringFromClass(vc.class), [sels componentsJoinedByString:@", "]);
+
+    __weak UIViewController *weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *strongVC = weakVC;
+        if (!strongVC) return;
+        UIBarButtonItem *rItem = strongVC.navigationItem.rightBarButtonItem;
+        NSString *rTitle = rItem.title ?: @"nil";
+        NSString *rTarget = rItem.target ? NSStringFromClass(object_getClass(rItem.target)) : @"nil";
+        NSString *rAction = rItem.action ? NSStringFromSelector(rItem.action) : @"nil";
+        NSMutableArray<NSString *> *btnInfo = [NSMutableArray array];
+        UIView *cv = rItem.customView;
+        if (cv) {
+            NSMutableArray<UIButton *> *btns = [NSMutableArray array];
+            if ([cv isKindOfClass:UIButton.class]) [btns addObject:(UIButton *)cv];
+            for (UIView *sub in cv.subviews) {
+                if ([sub isKindOfClass:UIButton.class]) [btns addObject:(UIButton *)sub];
+            }
+            for (UIButton *b in btns) {
+                for (id t in b.allTargets) {
+                    NSArray<NSString *> *acts = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
+                    [btnInfo addObject:[NSString stringWithFormat:@"btn(%@)->%@:%@",
+                                        b.currentTitle ?: @"",
+                                        NSStringFromClass(object_getClass(t)),
+                                        [acts componentsJoinedByString:@"/"]]];
+                }
+            }
+        }
+        MFDiagnosticLog(@"ComposeProbe rightBar: count=%lu title=%@ target=%@ action=%@ custom=[%@]",
+                        (unsigned long)strongVC.navigationItem.rightBarButtonItems.count,
+                        rTitle, rTarget, rAction, [btnInfo componentsJoinedByString:@", "]);
+    });
+}
+
 static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption) {
     if (!vc || caption.length == 0) return;
     MFSafeSetValue(vc, @"setDefaultText:", caption);
@@ -383,37 +454,85 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
     MFSafeSetValue(vc, @"setText:", caption);
     MFSafeSetValue(vc, @"setForwardText:", caption);
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!vc.isViewLoaded) {
-            [vc loadViewIfNeeded];
+    __weak UIViewController *weakVC = vc;
+    void (^applyAndRelayout)(BOOL) = ^(BOOL forceRelayout) {
+        UIViewController *strongVC = weakVC;
+        if (!strongVC) return;
+        if (!strongVC.isViewLoaded) {
+            [strongVC loadViewIfNeeded];
         }
-        NSArray<NSString *> *tvNames = @[@"textView", @"m_textView", @"_textView", @"_m_textView"];
+        NSArray<NSString *> *tvNames = @[@"textView", @"m_textView", @"_textView", @"_m_textView", @"m_growTextView", @"_m_growTextView", @"growTextView"];
+        id tv = nil;
         for (NSString *name in tvNames) {
-            id tv = MFSafeValue(vc, name);
+            tv = MFSafeValue(strongVC, name);
             if (!tv) {
-                Ivar iv = class_getInstanceVariable(vc.class, name.UTF8String);
+                Ivar iv = class_getInstanceVariable(strongVC.class, name.UTF8String);
                 if (iv) {
                     const char *enc = ivar_getTypeEncoding(iv);
                     if (enc && enc[0] == '@') {
-                        @try { tv = object_getIvar(vc, iv); } @catch (__unused NSException *e) {}
+                        @try { tv = object_getIvar(strongVC, iv); } @catch (__unused NSException *e) {}
                     }
                 }
             }
-            if (!tv) continue;
-            if ([tv isKindOfClass:UITextView.class]) {
-                UITextView *textView = (UITextView *)tv;
-                if (textView.text.length == 0) {
-                    textView.text = caption;
-                }
-                break;
-            } else {
-                NSString *cur = MFSafeString(tv, @"text");
-                if (cur.length == 0) {
-                    MFSafeSetValue(tv, @"setText:", caption);
-                }
-                break;
+            if (tv) break;
+        }
+        if (!tv) return;
+
+        UITextView *innerTV = MFFindInnerUITextView(tv);
+        BOOL changed = NO;
+        if ([tv isKindOfClass:UITextView.class]) {
+            UITextView *textView = (UITextView *)tv;
+            if (textView.text.length == 0) {
+                textView.text = caption;
+                changed = YES;
+            }
+        } else {
+            NSString *cur = MFSafeString(tv, @"text");
+            if (cur.length == 0) {
+                MFSafeSetValue(tv, @"setText:", caption);
+                changed = YES;
+            }
+            if (innerTV && innerTV.text.length == 0) {
+                innerTV.text = caption;
+                changed = YES;
             }
         }
+
+        if (changed || forceRelayout) {
+            if (innerTV) {
+                id<UITextViewDelegate> del = innerTV.delegate;
+                if (del && [del respondsToSelector:@selector(textViewDidChange:)]) {
+                    @try { [del textViewDidChange:innerTV]; } @catch (__unused NSException *e) {}
+                }
+                [[NSNotificationCenter defaultCenter] postNotificationName:UITextViewTextDidChangeNotification object:innerTV];
+                if (strongVC != (id)del && [strongVC respondsToSelector:@selector(textViewDidChange:)]) {
+                    @try {
+                        ((void (*)(id, SEL, id))objc_msgSend)(strongVC, @selector(textViewDidChange:), innerTV);
+                    } @catch (__unused NSException *e) {}
+                }
+                [innerTV setNeedsLayout];
+                [innerTV layoutIfNeeded];
+            }
+            if ([tv isKindOfClass:UIView.class]) {
+                [(UIView *)tv setNeedsLayout];
+                [(UIView *)tv layoutIfNeeded];
+            }
+            [strongVC.view setNeedsLayout];
+            [strongVC.view layoutIfNeeded];
+            if (forceRelayout) {
+                MFDiagnosticLog(@"Prefill relayout done: tvCls=%@ innerTV=%@ del=%@",
+                                NSStringFromClass(object_getClass(tv)),
+                                innerTV ? NSStringFromClass(innerTV.class) : @"nil",
+                                innerTV.delegate ? NSStringFromClass(object_getClass(innerTV.delegate)) : @"nil");
+            }
+        }
+    };
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        applyAndRelayout(NO);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        applyAndRelayout(YES);
     });
 }
 
@@ -527,6 +646,7 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
     MFDiagnosticLog(@"Created compose VC: %@ (delegate=%@)",
                     NSStringFromClass(vc.class),
                     timelineVC ? NSStringFromClass(timelineVC.class) : @"nil");
+    MFLogComposePublishProbeOnce(vc);
 
     if (payload.caption.length > 0) {
         MFPrefillCaptionOnComposeVC(vc, payload.caption);
