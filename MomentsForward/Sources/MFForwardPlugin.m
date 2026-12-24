@@ -1200,6 +1200,29 @@ static id _Nullable MFStartMediaDownloaderForVideo(id _Nullable dataItem, id raw
     return nil;
 }
 
+static id _Nullable MFStartMediaDownloaderForImage(id _Nullable dataItem, id rawMediaItem) {
+    if (!rawMediaItem) return nil;
+    Class dlCls = NSClassFromString(@"WCMediaDownloader");
+    if (!dlCls) return nil;
+    id downloader = nil;
+    SEL initBoth = NSSelectorFromString(@"initWithDataItem:mediaItem:");
+    if (dataItem && MFIsConcreteInstanceMethod(dlCls, initBoth)) {
+        @try {
+            downloader = ((id (*)(id, SEL, id, id))objc_msgSend)([dlCls alloc], initBoth, dataItem, rawMediaItem);
+        } @catch (__unused NSException *e) { downloader = nil; }
+    }
+    if (!downloader) return nil;
+    SEL startSel = NSSelectorFromString(@"Image_startDownload");
+    if (MFIsConcreteInstanceMethod(object_getClass(downloader), startSel)) {
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(downloader, startSel);
+            MFDiagnosticLog(@"Image download invoked WCMediaDownloader -Image_startDownload");
+            return downloader;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
 static void MFClearMediaDownloaderOnMain(id _Nullable downloader) {
     if (!downloader) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1277,7 +1300,7 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
                     }
                 }
             } else {
-                triggered = MFInvokeDownloadMediaWithType(dlMgr, raw, 1);
+                triggered = MFInvokeDownloadMediaWithType(dlMgr, raw, 2);
                 if (!triggered) {
                     for (NSString *sel in @[@"forceDownloadImage:", @"downloadImage:", @"addDownloadTask:"]) {
                         if (MFInvokeOneObjectArg(dlMgr, sel, raw)) { triggered = YES; break; }
@@ -1301,7 +1324,7 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
                     if (MFInvokeOneObjectArg(facade, sel, raw)) { triggered = YES; break; }
                 }
                 if (!triggered) {
-                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 1);
+                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 2);
                 }
             }
         }
@@ -1425,11 +1448,17 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
             }
 
             if (pendingIndices.count > 0 && !cancelToken.cancelled) {
+                NSMutableArray *activeImageDownloaders = [NSMutableArray array];
                 __block NSUInteger triggeredCount = 0;
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     for (NSNumber *idxNum in pendingIndices) {
                         if (cancelToken.cancelled) break;
-                        if (MFTriggerOnDemandNativeDownload(assets[idxNum.unsignedIntegerValue], NO)) {
+                        MFMediaAsset *pendingAsset = assets[idxNum.unsignedIntegerValue];
+                        id dl = MFStartMediaDownloaderForImage(payload.rawDataItem, pendingAsset.rawItem);
+                        if (dl) {
+                            [activeImageDownloaders addObject:dl];
+                            triggeredCount++;
+                        } else if (MFTriggerOnDemandNativeDownload(pendingAsset, NO)) {
                             triggeredCount++;
                         }
                     }
@@ -1437,7 +1466,8 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
 
                 if (triggeredCount > 0 && !cancelToken.cancelled) {
                     NSMutableSet<NSNumber *> *remaining = [NSMutableSet setWithArray:pendingIndices];
-                    for (int attempt = 0; attempt < 125 && remaining.count > 0 && !cancelToken.cancelled; attempt++) {
+                    BOOL triedFallbackType2 = NO;
+                    for (int attempt = 0; attempt < 187 && remaining.count > 0 && !cancelToken.cancelled; attempt++) {
                         [NSThread sleepForTimeInterval:0.08];
                         NSMutableArray<NSNumber *> *doneNow = [NSMutableArray array];
                         for (NSNumber *idxNum in remaining) {
@@ -1448,9 +1478,19 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
                         for (NSNumber *idxNum in doneNow) {
                             [remaining removeObject:idxNum];
                         }
+                        if (!triedFallbackType2 && attempt == 25 && remaining.count > 0 && !cancelToken.cancelled) {
+                            triedFallbackType2 = YES;
+                            NSArray<NSNumber *> *stillPending = remaining.allObjects;
+                            dispatch_sync(dispatch_get_main_queue(), ^{
+                                for (NSNumber *idxNum in stillPending) {
+                                    if (cancelToken.cancelled) break;
+                                    MFTriggerOnDemandNativeDownload(assets[idxNum.unsignedIntegerValue], NO);
+                                }
+                            });
+                        }
                         if (loadingAlert && totalCount > 1 && (attempt % 4 == 3 || remaining.count == 0)) {
                             NSUInteger readyCount = totalCount - remaining.count;
-                            NSString *msg = [NSString stringWithFormat:@"正在加载图片… %lu/%lu",
+                            NSString *msg = [NSString stringWithFormat:@"正在加载高清图片… %lu/%lu",
                                              (unsigned long)readyCount,
                                              (unsigned long)totalCount];
                             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1465,6 +1505,10 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
                                     (unsigned long)triggeredCount,
                                     (unsigned long)remaining.count);
                 }
+                for (id dl in activeImageDownloaders) {
+                    MFClearMediaDownloaderOnMain(dl);
+                }
+                [activeImageDownloaders removeAllObjects];
             }
 
             CGSize firstImagePx = CGSizeZero;
