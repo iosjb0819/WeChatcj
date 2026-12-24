@@ -212,190 +212,13 @@ static void MFShowFloatingToast(NSString *message) {
     });
 }
 
-static UIVisualEffect *MFCreateNativeDialogGlassEffect(void) {
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (glassClass) {
-        id effect = nil;
-        SEL styleSel = NSSelectorFromString(@"effectWithStyle:");
-        if ([glassClass respondsToSelector:styleSel]) {
-            NSMethodSignature *sig = [glassClass methodSignatureForSelector:styleSel];
-            if (sig && sig.numberOfArguments == 3 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
-                @try {
-                    effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassClass, styleSel, 0);
-                } @catch (__unused NSException *e) { effect = nil; }
-            }
-        }
-        if (!effect) {
-            SEL plainSel = NSSelectorFromString(@"effect");
-            if ([glassClass respondsToSelector:plainSel]) {
-                @try {
-                    effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, plainSel);
-                } @catch (__unused NSException *e) { effect = nil; }
-            }
-        }
-        if (!effect) {
-            @try { effect = [[glassClass alloc] init]; } @catch (__unused NSException *e) { effect = nil; }
-        }
-        if ([effect isKindOfClass:UIVisualEffect.class]) {
-            return (UIVisualEffect *)effect;
-        }
-    }
-    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
-}
-
-@interface MFForwardModeOverlayView : UIView
-@property (nonatomic, strong) UIView *backdropView;
-@property (nonatomic, strong) UIView *cardShadowView;
-@property (nonatomic, copy) void (^onEdit)(void);
-@property (nonatomic, copy) void (^onPublish)(void);
-@property (nonatomic, assign) BOOL dismissed;
+@interface MFAlertBackdropDismissHelper : NSObject
+@property (nonatomic, weak) UIAlertController *alert;
 @end
-
-@implementation MFForwardModeOverlayView
-
-- (instancetype)initWithFrame:(CGRect)frame onEdit:(void (^)(void))onEdit onPublish:(void (^)(void))onPublish {
-    self = [super initWithFrame:frame];
-    if (!self) return nil;
-    _onEdit = [onEdit copy];
-    _onPublish = [onPublish copy];
-    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-
-    UIView *backdrop = [[UIView alloc] initWithFrame:self.bounds];
-    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
-    backdrop.alpha = 0.0;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBackdropTap)];
-    [backdrop addGestureRecognizer:tap];
-    [self addSubview:backdrop];
-    _backdropView = backdrop;
-
-    CGFloat cardW = MIN(frame.size.width - 56.0, 320.0);
-    CGFloat padX = 22.0;
-    CGFloat contentW = cardW - padX * 2.0;
-
-    UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.text = @"转发朋友圈";
-    titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
-    titleLabel.textColor = UIColor.labelColor;
-    titleLabel.textAlignment = NSTextAlignmentCenter;
-    titleLabel.numberOfLines = 1;
-    CGSize titleSz = [titleLabel sizeThatFits:CGSizeMake(contentW, CGFLOAT_MAX)];
-    CGFloat titleY = 24.0;
-    titleLabel.frame = CGRectMake(padX, titleY, contentW, ceil(titleSz.height));
-
-    UILabel *msgLabel = [[UILabel alloc] init];
-    msgLabel.text = @"可直接静默发表，或进入编辑页修改后再发";
-    msgLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
-    msgLabel.textColor = UIColor.secondaryLabelColor;
-    msgLabel.textAlignment = NSTextAlignmentCenter;
-    msgLabel.numberOfLines = 0;
-    CGSize msgSz = [msgLabel sizeThatFits:CGSizeMake(contentW, CGFLOAT_MAX)];
-    CGFloat msgY = CGRectGetMaxY(titleLabel.frame) + 10.0;
-    msgLabel.frame = CGRectMake(padX, msgY, contentW, ceil(msgSz.height));
-
-    CGFloat btnY = CGRectGetMaxY(msgLabel.frame) + 24.0;
-    CGFloat btnH = 48.0;
-    CGFloat btnSide = 18.0;
-    CGFloat btnGap = 12.0;
-    CGFloat btnW = floor((cardW - btnSide * 2.0 - btnGap) * 0.5);
-    CGFloat cardH = btnY + btnH + 18.0;
-
-    UIView *shadowBox = [[UIView alloc] initWithFrame:CGRectMake(floor((frame.size.width - cardW) * 0.5),
-                                                                 floor((frame.size.height - cardH) * 0.5),
-                                                                 cardW,
-                                                                 cardH)];
-    shadowBox.backgroundColor = UIColor.clearColor;
-    shadowBox.layer.shadowColor = UIColor.blackColor.CGColor;
-    shadowBox.layer.shadowOpacity = 0.16;
-    shadowBox.layer.shadowRadius = 24.0;
-    shadowBox.layer.shadowOffset = CGSizeMake(0.0, 10.0);
-    shadowBox.alpha = 0.0;
-    shadowBox.transform = CGAffineTransformMakeScale(0.92, 0.92);
-    [self addSubview:shadowBox];
-    _cardShadowView = shadowBox;
-
-    UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:MFCreateNativeDialogGlassEffect()];
-    glassView.frame = shadowBox.bounds;
-    glassView.layer.cornerRadius = 26.0;
-    glassView.layer.cornerCurve = kCACornerCurveContinuous;
-    glassView.clipsToBounds = YES;
-    [shadowBox addSubview:glassView];
-
-    UIView *tintOverlay = [[UIView alloc] initWithFrame:glassView.bounds];
-    tintOverlay.backgroundColor = [UIColor.systemBackgroundColor colorWithAlphaComponent:0.55];
-    tintOverlay.userInteractionEnabled = NO;
-    [glassView.contentView addSubview:tintOverlay];
-
-    [glassView.contentView addSubview:titleLabel];
-    [glassView.contentView addSubview:msgLabel];
-
-    UIButton *editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    editBtn.frame = CGRectMake(btnSide, btnY, btnW, btnH);
-    editBtn.backgroundColor = UIColor.secondarySystemFillColor;
-    editBtn.layer.cornerRadius = btnH * 0.5;
-    editBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    editBtn.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-    [editBtn setTitle:@"编辑" forState:UIControlStateNormal];
-    [editBtn setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
-    [editBtn addTarget:self action:@selector(handleEditTap) forControlEvents:UIControlEventTouchUpInside];
-    [glassView.contentView addSubview:editBtn];
-
-    UIButton *publishBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    publishBtn.frame = CGRectMake(btnSide + btnW + btnGap, btnY, btnW, btnH);
-    publishBtn.backgroundColor = [UIColor colorWithRed:7.0/255.0 green:193.0/255.0 blue:96.0/255.0 alpha:1.0];
-    publishBtn.layer.cornerRadius = btnH * 0.5;
-    publishBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    publishBtn.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-    [publishBtn setTitle:@"发表" forState:UIControlStateNormal];
-    [publishBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [publishBtn addTarget:self action:@selector(handlePublishTap) forControlEvents:UIControlEventTouchUpInside];
-    [glassView.contentView addSubview:publishBtn];
-
-    return self;
+@implementation MFAlertBackdropDismissHelper
+- (void)handleBackdropTap:(__unused UITapGestureRecognizer *)gr {
+    [self.alert dismissViewControllerAnimated:YES completion:nil];
 }
-
-- (void)presentAnimated {
-    [UIView animateWithDuration:0.28
-                          delay:0.0
-         usingSpringWithDamping:0.82
-          initialSpringVelocity:0.4
-                        options:UIViewAnimationOptionCurveEaseOut
-                     animations:^{
-        self.backdropView.alpha = 1.0;
-        self.cardShadowView.alpha = 1.0;
-        self.cardShadowView.transform = CGAffineTransformIdentity;
-    } completion:nil];
-}
-
-- (void)dismissWithCompletion:(void (^ _Nullable)(void))completion {
-    if (self.dismissed) return;
-    self.dismissed = YES;
-    self.onEdit = nil;
-    self.onPublish = nil;
-    [UIView animateWithDuration:0.16 animations:^{
-        self.backdropView.alpha = 0.0;
-        self.cardShadowView.alpha = 0.0;
-        self.cardShadowView.transform = CGAffineTransformMakeScale(0.95, 0.95);
-    } completion:^(__unused BOOL finished) {
-        [self removeFromSuperview];
-        if (completion) completion();
-    }];
-}
-
-- (void)handleBackdropTap {
-    [self dismissWithCompletion:nil];
-}
-
-- (void)handleEditTap {
-    void (^cb)(void) = self.onEdit;
-    [self dismissWithCompletion:cb];
-}
-
-- (void)handlePublishTap {
-    void (^cb)(void) = self.onPublish;
-    [self dismissWithCompletion:cb];
-}
-
 @end
 
 NSString *MFCurrentHookStatusSummary(void) {
@@ -1739,23 +1562,101 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
     return MFStartForwardFlowForDataItem(dataItem, NO);
 }
 
+static NSString *MFBuildForwardConfirmMessage(MFForwardPayload * _Nullable payload) {
+    NSString *kindDesc = @"朋友圈动态";
+    if (payload) {
+        switch (payload.kind) {
+            case MFContentKindImages:
+                kindDesc = [NSString stringWithFormat:@"%lu 张图片", (unsigned long)payload.mediaAssets.count];
+                break;
+            case MFContentKindLivePhoto:
+                kindDesc = [NSString stringWithFormat:@"%lu 张实况照片", (unsigned long)payload.mediaAssets.count];
+                break;
+            case MFContentKindVideo:
+                kindDesc = @"1 段视频";
+                break;
+            case MFContentKindTextOnly:
+                kindDesc = @"纯文字";
+                break;
+            case MFContentKindWebLink:
+                kindDesc = @"链接分享";
+                break;
+            case MFContentKindMusic:
+                kindDesc = @"音乐分享";
+                break;
+            case MFContentKindMiniProgram:
+                kindDesc = @"小程序分享";
+                break;
+            default:
+                break;
+        }
+    }
+
+    NSString *captionPreview = nil;
+    if (payload.caption.length > 0) {
+        NSString *flat = [[payload.caption componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+        flat = [flat stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (flat.length > 0) {
+            if (flat.length > 26) {
+                NSRange r = [flat rangeOfComposedCharacterSequenceAtIndex:26];
+                captionPreview = [[flat substringToIndex:r.location] stringByAppendingString:@"…"];
+            } else {
+                captionPreview = flat;
+            }
+        }
+    }
+
+    if (captionPreview.length > 0) {
+        return [NSString stringWithFormat:@"内容：%@\n文案：%@\n\n点“发表”将直接静默发布，点“编辑”可先修改文案或可见范围。",
+                kindDesc, captionPreview];
+    }
+    return [NSString stringWithFormat:@"内容：%@\n\n点“发表”将直接静默发布，点“编辑”可先修改文案或可见范围。",
+            kindDesc];
+}
+
 static void MFShowForwardModeAlert(id _Nullable dataItem) {
     if (!MFIsForwardEnabled() || gMFPresentingCompose) return;
     id target = dataItem ?: gMFCurrentDataItem;
-    UIWindow *win = MFKeyWindow();
-    if (!win) {
+    UIViewController *presenter = gMFCurrentMomentsVC;
+    if (!presenter || !presenter.view.window || presenter.presentedViewController) {
+        presenter = MFTopViewController(nil);
+    }
+    if (!presenter) {
         MFStartForwardFlowForDataItem(target, NO);
         return;
     }
-    MFForwardModeOverlayView *overlay = [[MFForwardModeOverlayView alloc] initWithFrame:win.bounds
-                                                                                 onEdit:^{
+
+    MFForwardPayload *previewPayload = MFExtractPayload(target);
+    NSString *message = MFBuildForwardConfirmMessage(previewPayload);
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"转发朋友圈"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction *editAction = [UIAlertAction actionWithTitle:@"编辑"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *action) {
         MFStartForwardFlowForDataItem(target, NO);
-    }
-                                                                              onPublish:^{
+    }];
+    UIAlertAction *publishAction = [UIAlertAction actionWithTitle:@"发表"
+                                                            style:UIAlertActionStyleDefault
+                                                          handler:^(__unused UIAlertAction *action) {
         MFStartForwardFlowForDataItem(target, YES);
     }];
-    [win addSubview:overlay];
-    [overlay presentAnimated];
+    [alert addAction:editAction];
+    [alert addAction:publishAction];
+    alert.preferredAction = publishAction;
+
+    [presenter presentViewController:alert animated:YES completion:^{
+        UIView *backdrop = alert.view.superview.subviews.firstObject;
+        if (backdrop) {
+            backdrop.userInteractionEnabled = YES;
+            MFAlertBackdropDismissHelper *helper = [[MFAlertBackdropDismissHelper alloc] init];
+            helper.alert = alert;
+            objc_setAssociatedObject(alert, @selector(handleBackdropTap:), helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:helper action:@selector(handleBackdropTap:)];
+            [backdrop addGestureRecognizer:tap];
+        }
+    }];
 }
 
 #pragma mark - Native Operate Pill Injection ([ ♡ 赞 | 💬 评论 ] -> [ ♡ 赞 | 💬 评论 | ↪ 转发 ])
