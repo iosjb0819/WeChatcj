@@ -1,9 +1,10 @@
 # MomentsForward（朋友圈转发）
 
-适用于微信 8.0.81 的独立朋友圈转发插件（`0.1.0-test`）。
+适用于微信 8.0.81 的独立朋友圈转发插件（`0.1.9-test`）。
 
 ## 功能范围
-- 支持所有常见朋友圈内容类型：纯文字、单图/多图、视频、实况图（Live Photo）、网页链接/公众号文章、音乐、小程序。
+- 支持所有常见朋友圈内容类型：纯文字、单图/多图、视频、实况图（Live Photo）、网页链接/公众号文章、视频号卡片、音乐、小程序。
+- 未点开过的图片和视频在点击「转发」时按需调用微信原生高速通道后台加载（带实时进度与取消按钮），平时刷朋友圈不额外预加载、不浪费流量。
 - 转发按钮直接融入微信原生菜单，不改动界面样式。
 - 点击“转发”后打开微信原生发朋友圈编辑页，自动填入原内容，方便编辑后发布。
 - 不附带自动复制文案、一键存原图/视频等额外功能。
@@ -17,7 +18,7 @@ zsh MomentsForward/build.sh
 ```
 
 输出位于 `MomentsForward/dist/`：
-- `local.momentsforward_0.1.0-test_iphoneos-arm64.deb`
+- `local.momentsforward_0.1.9-test_iphoneos-arm64.deb`
 - `MomentsForward.dylib`
 - `MomentsForward.plist`
 - `MomentsForward-source.zip`

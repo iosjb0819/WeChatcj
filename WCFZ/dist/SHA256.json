@@ -1,6 +1,6 @@
 {
-  "local.wcfz_1.0.0-test_iphoneos-arm64.deb": "d290337fbc2d6099ee4986c4aa0a2a7e4eb7057f20a6e1d2a289c9622f21ba5f",
-  "WCFZ.dylib": "f0a92fb714840aa926bd375d626cd615a0b29cfd796f3ee67e5f226bd60508c0",
-  "WCFZ-source.zip": "08c180aa6d171cf7cc889f6e095c0ac96c3d26a454d5bbf79327ceca481ede58",
+  "local.wcfz_1.0.6-test_iphoneos-arm64.deb": "1b4d97e66b2dd1ac638483a4c706abdd7ea0d709fadc371eae7a2d1bae0aa05f",
+  "WCFZ.dylib": "1bfbd4c2577dc2af278372defbdb02d11d1a86eeffb1560f42b443b6d864de8f",
+  "WCFZ-source.zip": "bd4312c544becda453166b7fe65248140dda5f1547a139db74b222a0842a303f",
   "WCFZ.plist": "0bb62d6c97476a81069503cf9804e94d6ebfdb77e48c0f2818056303cfb6f1b7"
 }
