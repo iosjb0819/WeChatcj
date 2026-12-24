@@ -1114,13 +1114,13 @@ static NSString * _Nullable MFResolveLiveLocalPath(MFMediaAsset *asset, BOOL isV
         }
         return nil;
     } else {
-        if (MFValidLocalFileSize(asset.localImagePath) > 256) return asset.localImagePath;
+        if (MFValidLocalFileSize(asset.localImagePath) > 1024) return asset.localImagePath;
         id raw = asset.rawItem;
         if (raw) {
-            NSArray<NSString *> *sels = @[@"pathForImage", @"getPathForImage", @"pathForData", @"tmpPathForImage", @"pathForPreview", @"getThumbImagePath"];
+            NSArray<NSString *> *sels = @[@"pathForImage", @"getPathForImage", @"pathForData", @"pathForBigImage", @"getBigImagePath"];
             for (NSString *s in sels) {
                 NSString *p = MFSafeString(raw, s);
-                if (MFValidLocalFileSize(p) > 256) return p;
+                if (MFValidLocalFileSize(p) > 1024) return p;
             }
         }
         return nil;
@@ -1467,18 +1467,30 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
                 }
             }
 
+            CGSize firstImagePx = CGSizeZero;
             for (MFMediaAsset *asset in assets) {
                 if (cancelToken.cancelled) break;
-                UIImage *img = MFGetCachedNativeImage(asset);
+                UIImage *img = nil;
+                NSString *hdPath = MFResolveLiveLocalPath(asset, NO);
+                if (hdPath.length > 0) {
+                    img = [UIImage imageWithContentsOfFile:hdPath];
+                }
                 if (!img && asset.imageURL.length > 0) {
                     NSData *data = MFLoadDataForURLString(asset.imageURL);
                     if (data.length > 0) img = [UIImage imageWithData:data];
+                }
+                if (!img) {
+                    img = MFGetCachedNativeImage(asset);
                 }
                 if (!img && asset.thumbURL.length > 0) {
                     NSData *data = MFLoadDataForURLString(asset.thumbURL);
                     if (data.length > 0) img = [UIImage imageWithData:data];
                 }
                 if (!img) continue;
+
+                if (CGSizeEqualToSize(firstImagePx, CGSizeZero)) {
+                    firstImagePx = CGSizeMake(img.size.width * img.scale, img.size.height * img.scale);
+                }
 
                 NSString *livePath = nil;
                 if (asset.isLivePhoto) {
@@ -1492,7 +1504,11 @@ static BOOL MFStartForwardFlowInternal(id _Nullable dataItem,
                 id mediaObj = MFBuildNativeImageObject(img, livePath);
                 if (mediaObj) [preparedImages addObject:mediaObj];
             }
-            MFDiagnosticLog(@"Prepared images count=%lu/%lu", (unsigned long)preparedImages.count, (unsigned long)totalCount);
+            MFDiagnosticLog(@"Prepared images count=%lu/%lu firstPx=%.0fx%.0f",
+                            (unsigned long)preparedImages.count,
+                            (unsigned long)totalCount,
+                            firstImagePx.width,
+                            firstImagePx.height);
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
             NSString *srcPath = MFResolveLiveLocalPath(first, YES);
@@ -2460,10 +2476,45 @@ static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
         if (u.length > 0) [self.selectedUsernames addObject:u];
     }
 
-    self.allFriends = MFLoadAllWeChatFriends();
-    [self buildIndexedSectionsFromFriends:self.allFriends];
+    self.allFriends = @[];
+    self.sectionTitles = @[];
+    self.sectionEntries = @[];
     self.filteredFriends = @[];
     [self updateDoneButtonTitle];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<MFContactEntry *> *loaded = MFLoadAllWeChatFriends();
+        UILocalizedIndexedCollation *collation = [UILocalizedIndexedCollation currentCollation];
+        NSUInteger sectionCount = collation.sectionTitles.count;
+        NSMutableArray<NSMutableArray<MFContactEntry *> *> *buckets = [NSMutableArray arrayWithCapacity:sectionCount];
+        for (NSUInteger i = 0; i < sectionCount; i++) {
+            [buckets addObject:[NSMutableArray array]];
+        }
+        for (MFContactEntry *entry in loaded) {
+            NSInteger idx = [collation sectionForObject:entry collationStringSelector:@selector(displayName)];
+            if (idx >= 0 && (NSUInteger)idx < sectionCount) {
+                [buckets[(NSUInteger)idx] addObject:entry];
+            }
+        }
+        NSMutableArray<NSString *> *titles = [NSMutableArray array];
+        NSMutableArray<NSArray<MFContactEntry *> *> *sections = [NSMutableArray array];
+        for (NSUInteger i = 0; i < sectionCount; i++) {
+            if (buckets[i].count == 0) continue;
+            NSArray<MFContactEntry *> *sorted = [collation sortedArrayFromArray:buckets[i]
+                                                        collationStringSelector:@selector(displayName)];
+            [titles addObject:collation.sectionTitles[i]];
+            [sections addObject:sorted];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.allFriends = loaded;
+            strongSelf.sectionTitles = titles;
+            strongSelf.sectionEntries = sections;
+            [strongSelf.tableView reloadData];
+        });
+    });
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -2487,7 +2538,6 @@ static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
             [added addObject:f.username];
         }
     }
-    // Preserve any previously saved target whose username wasn't in the current list if still selected
     for (NSDictionary<NSString *, NSString *> *existing in MFAutoForwardTargets()) {
         NSString *u = existing[@"username"];
         if (u.length > 0 && [self.selectedUsernames containsObject:u] && ![added containsObject:u]) {
@@ -2568,7 +2618,7 @@ static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
     if (!entry) {
         UITableViewCell *emptyCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         emptyCell.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
-        emptyCell.textLabel.text = self.allFriends.count == 0 ? @"未读取到微信好友列表" : @"未找到匹配好友";
+        emptyCell.textLabel.text = self.allFriends.count == 0 ? @"正在加载微信好友…" : @"未找到匹配好友";
         emptyCell.textLabel.textColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
         emptyCell.textLabel.textAlignment = NSTextAlignmentCenter;
         emptyCell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2596,10 +2646,77 @@ static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
 
 @end
 
+#pragma mark - Native MultiSelectContactsViewController Safe Host
+
+static void MFSafeSetIntegerArg(id obj, NSString *selectorName, NSInteger value) {
+    if (!obj || selectorName.length == 0) return;
+    SEL sel = NSSelectorFromString(selectorName);
+    @try {
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3) return;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a) return;
+        char t = a[0];
+        if (t == 'B') {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, value != 0);
+        } else if (t == 'c' || t == 'C') {
+            ((void (*)(id, SEL, signed char))objc_msgSend)(obj, sel, (signed char)(value != 0));
+        } else if (t == 'i' || t == 'I') {
+            ((void (*)(id, SEL, int))objc_msgSend)(obj, sel, (int)value);
+        } else if (t == 'q' || t == 'Q' || t == 'l' || t == 'L') {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(obj, sel, value);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static NSDictionary<NSString *, NSString *> * _Nullable MFContactDictFromObject(id _Nullable contact, NSString * _Nullable selfUsername) {
+    NSString *u = MFContactUsername(contact);
+    if (!MFIsSelectableContactObject(contact, u, selfUsername)) return nil;
+    NSString *name = MFContactDisplayName(contact, u) ?: u;
+    return @{@"username": u, @"displayName": name};
+}
+
+@interface MFNativePickerNavigationController : UINavigationController
+- (void)sanitizeOverlappingTitleForViewController:(UIViewController * _Nullable)vc;
+@end
+
+@implementation MFNativePickerNavigationController
+
+- (void)sanitizeOverlappingTitleForViewController:(UIViewController * _Nullable)vc {
+    if (!vc) return;
+    if (vc.navigationItem.titleView && vc.navigationItem.title.length > 0) {
+        vc.navigationItem.title = nil;
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self sanitizeOverlappingTitleForViewController:self.topViewController];
+}
+
+- (UIViewController *)popViewControllerAnimated:(BOOL)animated {
+    if (self.viewControllers.count <= 1) {
+        [self dismissViewControllerAnimated:animated completion:nil];
+        return nil;
+    }
+    return [super popViewControllerAnimated:animated];
+}
+
+- (NSArray<UIViewController *> *)popToRootViewControllerAnimated:(BOOL)animated {
+    if (self.viewControllers.count <= 1) {
+        [self dismissViewControllerAnimated:animated completion:nil];
+        return nil;
+    }
+    return [super popToRootViewControllerAnimated:animated];
+}
+
+@end
+
 #pragma mark - Watched Friends Management Page
 
 @interface MFAutoForwardTargetsViewController : UITableViewController
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *targets;
+@property (nonatomic, weak, nullable) UIViewController *activeNativePicker;
 @end
 
 @implementation MFAutoForwardTargetsViewController
@@ -2667,20 +2784,110 @@ static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)dismissActiveNativePickerWithCompletion:(void (^ _Nullable)(void))completion {
+    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
+    self.activeNativePicker = nil;
+    if (presented && !presented.isBeingDismissed) {
+        [presented dismissViewControllerAnimated:YES completion:completion];
+    } else if (completion) {
+        completion();
+    }
+}
+
 - (void)presentWeChatFriendPicker {
+    if (self.presentedViewController || self.activeNativePicker) return;
+
+    Class pickerCls = NSClassFromString(@"MultiSelectContactsViewController");
+    UIViewController *pickerVC = nil;
+    if (pickerCls && [pickerCls isSubclassOfClass:UIViewController.class]) {
+        @try {
+            pickerVC = [[pickerCls alloc] init];
+        } @catch (__unused NSException *e) {
+            pickerVC = nil;
+        }
+    }
+
+    if (pickerVC) {
+        MFSafeSetValue(pickerVC, @"setM_delegate:", self);
+        MFSafeSetValue(pickerVC, @"setDelegate:", self);
+        MFSafeSetIntegerArg(pickerVC, @"setM_uiScene:", 1);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bShowRadarCreateRoom:", 0);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bShowHistoryGroup:", 0);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bMultiSelect:", 1);
+        MFSafeSetIntegerArg(pickerVC, @"setM_bKeepCurViewAfterSelect:", 0);
+
+        MFNativePickerNavigationController *nav = [[MFNativePickerNavigationController alloc] initWithRootViewController:pickerVC];
+        nav.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.activeNativePicker = nav;
+        MFDiagnosticLog(@"AutoForward presenting native MultiSelectContactsViewController in isolated nav");
+        __weak MFNativePickerNavigationController *weakNav = nav;
+        __weak UIViewController *weakPicker = pickerVC;
+        [self presentViewController:nav animated:YES completion:^{
+            [weakNav sanitizeOverlappingTitleForViewController:weakPicker];
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakNav sanitizeOverlappingTitleForViewController:weakPicker];
+        });
+        return;
+    }
+
     MFWeChatFriendPickerViewController *picker = [[MFWeChatFriendPickerViewController alloc] init];
     __weak typeof(self) weakSelf = self;
     picker.onConfirm = ^(NSArray<NSDictionary<NSString *, NSString *> *> *selected) {
         MFSetAutoForwardTargets(selected);
         MFAutoForwardRefreshSchedule();
-        MFDiagnosticLog(@"AutoForward updated targets from friend picker (total=%lu)",
+        MFDiagnosticLog(@"AutoForward updated targets from fallback picker (total=%lu)",
                         (unsigned long)selected.count);
         [weakSelf reloadTargets];
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
-    MFDiagnosticLog(@"AutoForward presenting MFWeChatFriendPickerViewController");
+    MFDiagnosticLog(@"AutoForward presenting async fallback friend picker");
     [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)handleNativePickedContacts:(NSArray * _Nullable)contacts {
+    NSString *selfUsername = MFGetSelfUsername();
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *picked = [NSMutableArray array];
+    for (id obj in contacts) {
+        NSDictionary<NSString *, NSString *> *dict = MFContactDictFromObject(obj, selfUsername);
+        if (dict) [picked addObject:dict];
+    }
+    if (picked.count > 0) {
+        MFAutoForwardAddTargets(picked);
+        MFAutoForwardRefreshSchedule();
+        MFDiagnosticLog(@"AutoForward added %lu friend(s) from native picker (total=%lu)",
+                        (unsigned long)picked.count,
+                        (unsigned long)MFAutoForwardTargets().count);
+    }
+    __weak typeof(self) weakSelf = self;
+    [self dismissActiveNativePickerWithCompletion:^{
+        [weakSelf reloadTargets];
+    }];
+}
+
+// Native MultiSelectContactsViewControllerDelegate callbacks
+- (void)onMultiSelectContactReturn:(NSArray *)contacts {
+    [self handleNativePickedContacts:contacts];
+}
+
+- (void)onMultiSelectContactReturn:(NSArray *)contacts selectContactFromGroup:(__unused id)group type:(__unused unsigned int)type {
+    [self handleNativePickedContacts:contacts];
+}
+
+- (void)onMultiSelectContactCancelForSns {
+    MFDiagnosticLog(@"AutoForward native picker cancelled (Sns)");
+    [self dismissActiveNativePickerWithCompletion:nil];
+}
+
+- (void)onMultiSelectContactViewControllerCancel {
+    MFDiagnosticLog(@"AutoForward native picker cancelled");
+    [self dismissActiveNativePickerWithCompletion:nil];
+}
+
+- (void)onCancelBack:(__unused id)sender {
+    MFDiagnosticLog(@"AutoForward native picker onCancelBack");
+    [self dismissActiveNativePickerWithCompletion:nil];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -2842,21 +3049,48 @@ static id _Nullable MFInvokeItemAtIndexSelector(id target, NSString *selName, NS
     return nil;
 }
 
-static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
-    static BOOL logged = NO;
-    if (logged) return;
-    logged = YES;
-    Class cls = facade ? object_getClass(facade) : NSClassFromString(@"WCFacade");
-    if (!cls) return;
+static id _Nullable MFGetWCTimeLineMgr(id _Nullable facade) {
+    id mgr = MFGetMMService(@"WCTimeLineMgr");
+    if (mgr) return mgr;
+    if (facade) {
+        for (NSString *selName in @[@"timelineMgr", @"getTimelineMgr", @"m_timelineMgr", @"m_oTimelineMgr"]) {
+            SEL sel = NSSelectorFromString(selName);
+            @try {
+                NSMethodSignature *sig = [facade methodSignatureForSelector:sel];
+                if (sig && sig.numberOfArguments == 2 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+                    id v = ((id (*)(id, SEL))objc_msgSend)(facade, sel);
+                    if (v) return v;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        Class cls = object_getClass(facade);
+        for (NSString *ivarName in @[@"m_timelineMgr", @"_m_timelineMgr", @"_timelineMgr", @"m_oTimelineMgr"]) {
+            Ivar iv = class_getInstanceVariable(cls, ivarName.UTF8String);
+            if (!iv) continue;
+            const char *enc = ivar_getTypeEncoding(iv);
+            if (enc && enc[0] == '@') {
+                @try {
+                    id v = object_getIvar(facade, iv);
+                    if (v) return v;
+                } @catch (__unused NSException *e) {}
+            }
+        }
+    }
+    return nil;
+}
+
+static NSString *MFCollectTimelineSelectorsForClass(Class _Nullable cls) {
+    if (!cls) return @"(nil)";
     NSMutableArray<NSString *> *hits = [NSMutableArray array];
     Class cur = cls;
-    while (cur && cur != NSObject.class && hits.count < 30) {
+    while (cur && cur != NSObject.class && hits.count < 28) {
         unsigned int count = 0;
         Method *methods = class_copyMethodList(cur, &count);
-        for (unsigned int i = 0; i < count && hits.count < 30; i++) {
+        for (unsigned int i = 0; i < count && hits.count < 28; i++) {
             const char *name = sel_getName(method_getName(methods[i]));
             if (!name) continue;
-            if (strstr(name, "Timeline") || strstr(name, "DataItem") || strstr(name, "timeline")) {
+            if (strstr(name, "Timeline") || strstr(name, "DataItem") || strstr(name, "DataHead") ||
+                strstr(name, "dataHead") || strstr(name, "Changed") || strstr(name, "timeline")) {
                 NSString *s = [NSString stringWithUTF8String:name];
                 if (s && ![hits containsObject:s]) [hits addObject:s];
             }
@@ -2864,7 +3098,18 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
         if (methods) free(methods);
         cur = class_getSuperclass(cur);
     }
-    MFDiagnosticLog(@"AutoForward WCFacade timeline selectors: %@", [hits componentsJoinedByString:@", "]);
+    return hits.count > 0 ? [hits componentsJoinedByString:@", "] : @"(none)";
+}
+
+static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) {
+    static BOOL logged = NO;
+    if (logged) return;
+    logged = YES;
+    MFDiagnosticLog(@"AutoForward discovery: facade=%@ tlMgr=%@",
+                    facade ? NSStringFromClass(object_getClass(facade)) : @"nil",
+                    tlMgr ? NSStringFromClass(object_getClass(tlMgr)) : @"nil");
+    MFDiagnosticLog(@"WCFacade timeline selectors: %@", MFCollectTimelineSelectorsForClass(NSClassFromString(@"WCFacade")));
+    MFDiagnosticLog(@"WCTimeLineMgr timeline selectors: %@", MFCollectTimelineSelectorsForClass(NSClassFromString(@"WCTimeLineMgr")));
 }
 
 @interface MFAutoForwardScheduler : NSObject
@@ -2976,17 +3221,29 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
     }
 
     id facade = MFGetWCFacadeService();
-    if (facade) {
-        BOOL refreshed = NO;
-        for (NSString *sel in @[@"updateTimelineHead", @"updateTimelineHeadWithFirstPage", @"getTimelineHead", @"refreshTimelineHead"]) {
-            if (MFInvokeNoArgRefreshSelector(facade, sel)) {
+    id tlMgr = MFGetWCTimeLineMgr(facade);
+    BOOL refreshed = NO;
+    NSArray<NSString *> *refreshSels = @[
+        @"updateTimelineHead",
+        @"updateDataHead",
+        @"tryUpdateDataHead",
+        @"updateTimelineHeadWithFirstPage",
+        @"updateDataHeadWithPrePage",
+        @"beginUpdateTimelineHead",
+        @"getTimelineHead",
+        @"refreshTimelineHead"
+    ];
+    for (id target in (tlMgr && facade ? @[tlMgr, facade] : (tlMgr ? @[tlMgr] : (facade ? @[facade] : @[])))) {
+        for (NSString *sel in refreshSels) {
+            if (MFInvokeNoArgRefreshSelector(target, sel)) {
                 refreshed = YES;
                 break;
             }
         }
-        if (!refreshed) {
-            MFLogTimelineDiscoveryOnce(facade);
-        }
+        if (refreshed) break;
+    }
+    if (!refreshed) {
+        MFLogTimelineDiscoveryOnce(facade, tlMgr);
     }
 
     [self scanCachedTimelineItems];
@@ -2995,36 +3252,64 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
     });
 }
 
-- (void)scanCachedTimelineItems {
-    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
-    id facade = MFGetWCFacadeService();
-    if (!facade) return;
-
-    NSInteger count = MFInvokeCountSelector(facade, @"getTimelineDataItemCount");
-    if (count < 0) count = MFInvokeCountSelector(facade, @"countOfDataItem");
+- (BOOL)scanItemsFromSource:(id _Nullable)source {
+    if (!source) return NO;
+    NSInteger count = -1;
+    for (NSString *cSel in @[@"getTimelineDataItemCount", @"getCountOfDataItem", @"countOfDataItem"]) {
+        count = MFInvokeCountSelector(source, cSel);
+        if (count >= 0) break;
+    }
     if (count > 0) {
         NSUInteger limit = (NSUInteger)MIN(count, 40);
         for (NSUInteger i = 0; i < limit; i++) {
-            id item = MFInvokeItemAtIndexSelector(facade, @"getTimelineDataItemOfIndex:", i);
-            if (!item) item = MFInvokeItemAtIndexSelector(facade, @"getDataItemOfIndex:", i);
+            id item = MFInvokeItemAtIndexSelector(source, @"getTimelineDataItemOfIndex:", i);
+            if (!item) item = MFInvokeItemAtIndexSelector(source, @"getDataItemOfIndex:", i);
             if (item) [self inspectDataItem:item];
         }
-        return;
+        return YES;
     }
 
-    for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems"]) {
-        id res = MFSafeValue(facade, arrSel);
-        if ([res isKindOfClass:NSArray.class]) {
+    for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems", @"getAllDataItem", @"m_arrData", @"dataList"]) {
+        id res = MFSafeValue(source, arrSel);
+        if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
             NSArray *items = (NSArray *)res;
             NSUInteger limit = MIN(items.count, (NSUInteger)40);
             for (NSUInteger i = 0; i < limit; i++) {
                 [self inspectDataItem:items[i]];
             }
-            return;
+            return YES;
         }
     }
 
-    MFLogTimelineDiscoveryOnce(facade);
+    Class cls = object_getClass(source);
+    for (NSString *ivarName in @[@"m_arrData", @"_m_arrData", @"m_dataList", @"_dataList"]) {
+        Ivar iv = class_getInstanceVariable(cls, ivarName.UTF8String);
+        if (!iv) continue;
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc && enc[0] == '@') {
+            @try {
+                id res = object_getIvar(source, iv);
+                if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
+                    NSArray *items = (NSArray *)res;
+                    NSUInteger limit = MIN(items.count, (NSUInteger)40);
+                    for (NSUInteger i = 0; i < limit; i++) {
+                        [self inspectDataItem:items[i]];
+                    }
+                    return YES;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return NO;
+}
+
+- (void)scanCachedTimelineItems {
+    if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
+    id facade = MFGetWCFacadeService();
+    id tlMgr = MFGetWCTimeLineMgr(facade);
+    if ([self scanItemsFromSource:tlMgr]) return;
+    if ([self scanItemsFromSource:facade]) return;
+    MFLogTimelineDiscoveryOnce(facade, tlMgr);
 }
 
 - (void)inspectDataItem:(id _Nullable)dataItem {
@@ -3036,7 +3321,13 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
 
     NSTimeInterval createTime = MFExtractCreateTimeFromDataItem(dataItem);
     NSString *selfUsername = MFGetSelfUsername();
-    if (!MFAutoForwardShouldForwardItem(itemID, author, selfUsername, createTime)) return;
+    if (!MFAutoForwardShouldForwardItem(itemID, author, selfUsername, createTime)) {
+        if (MFAutoForwardDisplayNameForUsername(author) != nil && !MFAutoForwardHasForwardedItemID(itemID)) {
+            MFDiagnosticLog(@"AutoForward skipped target item=%@ author=%@ createTime=%.0f since=%.0f",
+                            itemID, author, createTime, MFAutoForwardEnabledSince());
+        }
+        return;
+    }
 
     [self.queuedIDs addObject:itemID];
     [self.pendingItems addObject:dataItem];
@@ -3068,7 +3359,6 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade) {
         return;
     }
 
-    // Sort chronologically (oldest first) so multiple new posts publish in original order.
     if (self.pendingItems.count > 1) {
         [self.pendingItems sortUsingComparator:^NSComparisonResult(id a, id b) {
             NSTimeInterval ta = MFExtractCreateTimeFromDataItem(a);
@@ -3138,6 +3428,64 @@ static void MFAutoForwardInspectLiveDataItem(id _Nullable dataItem) {
     }
 }
 
+static BOOL MFSwizzleDataItemSetter(Class cls, NSString *selName) {
+    if (!cls || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char *ret = method_copyReturnType(m);
+    char *arg = method_copyArgumentType(m, 2);
+    BOOL ok = (ret && strcmp(ret, "v") == 0 && arg && arg[0] == '@');
+    if (ret) free(ret);
+    if (arg) free(arg);
+    if (!ok) return NO;
+    IMP oldIMP = method_getImplementation(m);
+    IMP newIMP = imp_implementationWithBlock(^(id selfObj, id dataItem) {
+        ((void (*)(id, SEL, id))oldIMP)(selfObj, sel, dataItem);
+        MFRecordActiveContext(selfObj, dataItem);
+        if (dataItem) {
+            MFAutoForwardInspectLiveDataItem(dataItem);
+        }
+    });
+    class_replaceMethod(cls, sel, newIMP, method_getTypeEncoding(m));
+    return YES;
+}
+
+static BOOL MFSwizzleTimelineDataChanged(Class cls, NSString *selName) {
+    if (!cls || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 5) return NO;
+    char *ret = method_copyReturnType(m);
+    char *a1 = method_copyArgumentType(m, 2);
+    char *a2 = method_copyArgumentType(m, 3);
+    char *a3 = method_copyArgumentType(m, 4);
+    BOOL ok = (ret && strcmp(ret, "v") == 0 && a1 && a1[0] == '@' && a2 && a2[0] == '@' && a3 && a3[0] == '@');
+    if (ret) free(ret);
+    if (a1) free(a1);
+    if (a2) free(a2);
+    if (a3) free(a3);
+    if (!ok) return NO;
+    IMP oldIMP = method_getImplementation(m);
+    IMP newIMP = imp_implementationWithBlock(^(id selfObj, id added, id changed, id deleted) {
+        ((void (*)(id, SEL, id, id, id))oldIMP)(selfObj, sel, added, changed, deleted);
+        if ([added isKindOfClass:NSArray.class]) {
+            for (id item in (NSArray *)added) {
+                MFAutoForwardInspectLiveDataItem(item);
+            }
+        }
+        if ([changed isKindOfClass:NSArray.class]) {
+            for (id item in (NSArray *)changed) {
+                MFAutoForwardInspectLiveDataItem(item);
+            }
+        }
+    });
+    class_replaceMethod(cls, sel, newIMP, method_getTypeEncoding(m));
+    return YES;
+}
+
 void MFAutoForwardRefreshSchedule(void) {
     [[MFAutoForwardScheduler shared] refreshSchedule];
 }
@@ -3169,6 +3517,22 @@ void MFInstallMomentsForwardHooks(void) {
     for (NSString *name in cellClasses) {
         Class cls = NSClassFromString(name);
         if (MFSwizzleSetDataItemOnClass(cls)) {
+            installedCount++;
+        }
+        if (MFSwizzleDataItemSetter(cls, @"setItemData:")) {
+            installedCount++;
+        }
+        if (MFSwizzleDataItemSetter(cls, @"updateWithDataItem:")) {
+            installedCount++;
+        }
+    }
+
+    for (NSString *mgrName in @[@"WCTimeLineMgr", @"WCFacade", @"WCTimeLineViewController"]) {
+        Class cls = NSClassFromString(mgrName);
+        if (MFSwizzleTimelineDataChanged(cls, @"onDataChangedWithAdded:andChanged:andDeleted:")) {
+            installedCount++;
+        }
+        if (MFSwizzleTimelineDataChanged(cls, @"onTimelineDataChangedWithAdded:andChanged:andDeleted:")) {
             installedCount++;
         }
     }

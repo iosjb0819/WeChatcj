@@ -3,7 +3,7 @@ import io, tarfile, hashlib, json, zipfile
 
 root = Path(__file__).resolve().parent
 out = root / 'dist'
-version = '1.0.11-test'
+version = '1.0.12-test'
 
 def tgz(entries):
     buf = io.BytesIO()
