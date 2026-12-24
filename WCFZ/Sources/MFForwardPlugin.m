@@ -2010,42 +2010,6 @@ static UIColor *MFAutoForwardWeChatGreen(void) {
     return [UIColor colorWithRed:7.0 / 255.0 green:193.0 / 255.0 blue:96.0 / 255.0 alpha:1.0];
 }
 
-static void MFSafeSetIntegerArg(id obj, NSString *selectorName, NSInteger value) {
-    if (!obj || selectorName.length == 0) return;
-    SEL sel = NSSelectorFromString(selectorName);
-    @try {
-        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
-        if (!sig || sig.numberOfArguments != 3) return;
-        const char *a = [sig getArgumentTypeAtIndex:2];
-        if (!a) return;
-        switch (a[0]) {
-            case 'B':
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, value != 0);
-                break;
-            case 'c':
-                ((void (*)(id, SEL, signed char))objc_msgSend)(obj, sel, (signed char)value);
-                break;
-            case 'C':
-                ((void (*)(id, SEL, unsigned char))objc_msgSend)(obj, sel, (unsigned char)value);
-                break;
-            case 'i':
-                ((void (*)(id, SEL, int))objc_msgSend)(obj, sel, (int)value);
-                break;
-            case 'I':
-                ((void (*)(id, SEL, unsigned int))objc_msgSend)(obj, sel, (unsigned int)value);
-                break;
-            case 'q':
-                ((void (*)(id, SEL, long long))objc_msgSend)(obj, sel, (long long)value);
-                break;
-            case 'Q':
-                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel, (unsigned long long)value);
-                break;
-            default:
-                break;
-        }
-    } @catch (__unused NSException *e) {}
-}
-
 static NSString * _Nullable MFContactUsername(id _Nullable contact) {
     if (!contact) return nil;
     for (NSString *sel in @[@"m_nsUsrName", @"nsUsrName", @"userName", @"username"]) {
@@ -2062,6 +2026,15 @@ static NSString *MFContactDisplayName(id _Nullable contact, NSString *fallbackUs
         if (n.length > 0) return n;
     }
     return fallbackUsername;
+}
+
+static NSString * _Nullable MFContactAvatarURL(id _Nullable contact) {
+    if (!contact) return nil;
+    for (NSString *sel in @[@"m_nsHeadImgUrl", @"m_nsHeadHDImgUrl", @"headImgUrl"]) {
+        NSString *url = MFSafeString(contact, sel);
+        if (url.length > 0) return url;
+    }
+    return nil;
 }
 
 static NSString * _Nullable MFGetSelfUsername(void) {
@@ -2097,34 +2070,178 @@ static BOOL MFIsSelectableFriendUsername(NSString * _Nullable username, NSString
     return YES;
 }
 
-static NSDictionary<NSString *, NSString *> * _Nullable MFContactDictFromObject(id _Nullable contact, NSString * _Nullable selfUsername) {
-    NSString *u = MFContactUsername(contact);
-    if (!MFIsSelectableFriendUsername(u, selfUsername)) return nil;
-    NSString *name = MFContactDisplayName(contact, u);
-    return @{@"username": u, @"displayName": name ?: u};
+static BOOL MFIsSelectableContactObject(id _Nullable contact, NSString * _Nullable username, NSString * _Nullable selfUsername) {
+    if (!MFIsSelectableFriendUsername(username, selfUsername)) return NO;
+    if (!contact) return YES;
+    if (MFSafeInteger(contact, @"isChatroom", 0) != 0) return NO;
+    if (MFSafeInteger(contact, @"isBrandContact", 0) != 0) return NO;
+    if (MFSafeInteger(contact, @"isOpenIMContact", 0) != 0) return NO;
+    return YES;
 }
 
-static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(void) {
-    id contactMgr = MFGetMMService(@"CContactMgr");
-    if (!contactMgr) return @[];
-    NSString *selfUsername = MFGetSelfUsername();
+@interface MFContactEntry : NSObject
+@property (nonatomic, copy) NSString *username;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic, copy, nullable) NSString *avatarURL;
+@end
 
-    NSArray *rawContacts = nil;
+@implementation MFContactEntry
+@end
+
+static NSCache<NSString *, UIImage *> *MFAvatarImageCache(void) {
+    static NSCache<NSString *, UIImage *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 400;
+    });
+    return cache;
+}
+
+static NSMutableSet<NSString *> *MFAvatarInFlightSet(void) {
+    static NSMutableSet<NSString *> *inFlight = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inFlight = [NSMutableSet set];
+    });
+    return inFlight;
+}
+
+static UIImage *MFAvatarPlaceholderImage(NSString *displayName, NSString *username) {
+    NSString *trimmed = [displayName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *initial = @"友";
+    if (trimmed.length > 0) {
+        NSRange firstRange = [trimmed rangeOfComposedCharacterSequenceAtIndex:0];
+        initial = [[trimmed substringWithRange:firstRange] uppercaseString];
+    }
+    NSUInteger h = username.hash;
+    NSArray<UIColor *> *palette = @[
+        [UIColor colorWithRed:0.25 green:0.56 blue:0.86 alpha:1.0],
+        [UIColor colorWithRed:0.20 green:0.68 blue:0.47 alpha:1.0],
+        [UIColor colorWithRed:0.88 green:0.54 blue:0.24 alpha:1.0],
+        [UIColor colorWithRed:0.55 green:0.46 blue:0.84 alpha:1.0],
+        [UIColor colorWithRed:0.32 green:0.64 blue:0.68 alpha:1.0],
+    ];
+    UIColor *bgColor = palette[h % palette.count];
+    CGSize size = CGSizeMake(40.0, 40.0);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [bgColor setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size.width, size.height) cornerRadius:6.0] fill];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:18.0 weight:UIFontWeightMedium],
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+        };
+        CGSize textSize = [initial sizeWithAttributes:attrs];
+        CGRect textRect = CGRectMake((size.width - textSize.width) * 0.5,
+                                     (size.height - textSize.height) * 0.5,
+                                     textSize.width,
+                                     textSize.height);
+        [initial drawInRect:textRect withAttributes:attrs];
+    }];
+}
+
+static UIImage * _Nullable MFResolveSyncWeChatAvatar(NSString *username) {
+    if (username.length == 0) return nil;
+    UIImage *cached = [MFAvatarImageCache() objectForKey:username];
+    if (cached) return cached;
+
+    id headMgr = MFGetMMService(@"MMHeadImageMgr");
+    if (headMgr) {
+        for (NSString *selName in @[@"getHeadImage:", @"getHeadImg:", @"getHeadImageForUsrName:"]) {
+            SEL sel = NSSelectorFromString(selName);
+            @try {
+                NSMethodSignature *sig = [headMgr methodSignatureForSelector:sel];
+                if (!sig || sig.numberOfArguments != 3) continue;
+                const char *a = [sig getArgumentTypeAtIndex:2];
+                const char *r = sig.methodReturnType;
+                if (!a || a[0] != '@' || !r || r[0] != '@') continue;
+                id img = ((id (*)(id, SEL, id))objc_msgSend)(headMgr, sel, username);
+                if ([img isKindOfClass:UIImage.class]) {
+                    [MFAvatarImageCache() setObject:(UIImage *)img forKey:username];
+                    return (UIImage *)img;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return nil;
+}
+
+static void MFResolveWeChatAvatarForEntry(MFContactEntry *entry, void (^completion)(UIImage * _Nullable image)) {
+    if (!entry || entry.username.length == 0) {
+        if (completion) completion(nil);
+        return;
+    }
+    UIImage *syncImg = MFResolveSyncWeChatAvatar(entry.username);
+    if (syncImg) {
+        if (completion) completion(syncImg);
+        return;
+    }
+    if (entry.avatarURL.length == 0) {
+        if (completion) completion(nil);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:entry.avatarURL];
+    if (!url) {
+        if (completion) completion(nil);
+        return;
+    }
+    NSString *key = entry.username;
+    NSMutableSet<NSString *> *inFlight = MFAvatarInFlightSet();
+    if ([inFlight containsObject:key]) {
+        return;
+    }
+    [inFlight addObject:key];
+    NSURLRequest *req = [NSURLRequest requestWithURL:url
+                                         cachePolicy:NSURLRequestReturnCacheDataElseLoad
+                                     timeoutInterval:8.0];
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:req
+                                                               completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        UIImage *img = (!err && data.length > 0) ? [UIImage imageWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [MFAvatarInFlightSet() removeObject:key];
+            if (img) {
+                [MFAvatarImageCache() setObject:img forKey:key];
+            }
+            if (completion) completion(img);
+        });
+    }];
+    [task resume];
+}
+
+static NSArray * _Nullable MFQueryContactList(id contactMgr, unsigned int listType, unsigned int contactType) {
     SEL listSel = NSSelectorFromString(@"getContactList:contactType:");
     @try {
         NSMethodSignature *sig = [contactMgr methodSignatureForSelector:listSel];
-        if (sig && sig.numberOfArguments == 4 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
-            const char *a1 = [sig getArgumentTypeAtIndex:2];
-            id res = nil;
-            if (a1 && (a1[0] == 'I' || a1[0] == 'i')) {
-                res = ((id (*)(id, SEL, unsigned int, unsigned int))objc_msgSend)(contactMgr, listSel, 1, 0);
-            } else {
-                res = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(contactMgr, listSel, 1, 0);
-            }
-            if ([res isKindOfClass:NSArray.class]) rawContacts = (NSArray *)res;
+        if (!sig || sig.numberOfArguments != 4 || !sig.methodReturnType || sig.methodReturnType[0] != '@') {
+            return nil;
+        }
+        const char *a1 = [sig getArgumentTypeAtIndex:2];
+        id res = nil;
+        if (a1 && (a1[0] == 'I' || a1[0] == 'i')) {
+            res = ((id (*)(id, SEL, unsigned int, unsigned int))objc_msgSend)(contactMgr, listSel, listType, contactType);
+        } else {
+            res = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(contactMgr, listSel, (NSUInteger)listType, (NSUInteger)contactType);
+        }
+        if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
+            return (NSArray *)res;
         }
     } @catch (__unused NSException *e) {}
+    return nil;
+}
 
+static NSArray<MFContactEntry *> *MFLoadAllWeChatFriends(void) {
+    id contactMgr = MFGetMMService(@"CContactMgr");
+    if (!contactMgr) {
+        MFDiagnosticLog(@"AutoForward friend load: CContactMgr unavailable");
+        return @[];
+    }
+    NSString *selfUsername = MFGetSelfUsername();
+
+    NSArray *rawContacts = MFQueryContactList(contactMgr, 1, 0);
+    if (rawContacts.count == 0) {
+        rawContacts = MFQueryContactList(contactMgr, 1, 7);
+    }
     if (rawContacts.count == 0) {
         for (NSString *selName in @[@"getAllContacts", @"getAllFriendContacts"]) {
             id res = MFSafeValue(contactMgr, selName);
@@ -2135,65 +2252,205 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
         }
     }
 
-    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSMutableArray<MFContactEntry *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id c in rawContacts) {
-        NSDictionary<NSString *, NSString *> *dict = MFContactDictFromObject(c, selfUsername);
-        if (!dict) continue;
-        NSString *u = dict[@"username"];
+        NSString *u = MFContactUsername(c);
+        if (!MFIsSelectableContactObject(c, u, selfUsername)) continue;
         if ([seen containsObject:u]) continue;
         [seen addObject:u];
-        [result addObject:dict];
+
+        MFContactEntry *entry = [[MFContactEntry alloc] init];
+        entry.username = u;
+        entry.displayName = MFContactDisplayName(c, u) ?: u;
+        entry.avatarURL = MFContactAvatarURL(c);
+        [result addObject:entry];
     }
 
-    [result sortUsingComparator:^NSComparisonResult(NSDictionary<NSString *, NSString *> *a, NSDictionary<NSString *, NSString *> *b) {
-        return [a[@"displayName"] localizedStandardCompare:b[@"displayName"]];
-    }];
+    MFDiagnosticLog(@"AutoForward loaded %lu selectable WeChat friend(s) from %lu raw contact(s)",
+                    (unsigned long)result.count,
+                    (unsigned long)rawContacts.count);
     return result;
 }
 
-#pragma mark - Fallback Searchable Contact Picker (Used Only If Native Picker Unavailable)
+#pragma mark - WeChat-Styled Friend Picker (Standard UINavigationController)
 
-@interface MFFallbackContactPickerViewController : UITableViewController <UISearchResultsUpdating>
-@property (nonatomic, copy) void (^onConfirm)(NSArray<NSDictionary<NSString *, NSString *> *> *selected);
-@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *allFriends;
-@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *filteredFriends;
-@property (nonatomic, strong) NSMutableSet<NSString *> *selectedUsernames;
-@property (nonatomic, strong) UISearchController *searchController;
+@interface MFContactPickerCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *checkImageView;
+@property (nonatomic, strong) UIImageView *avatarImageView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, copy, nullable) NSString *representedUsername;
+- (void)configureWithEntry:(MFContactEntry *)entry selected:(BOOL)selected;
 @end
 
-@implementation MFFallbackContactPickerViewController
+@implementation MFContactPickerCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        _checkImageView = [[UIImageView alloc] init];
+        _checkImageView.translatesAutoresizingMaskIntoConstraints = NO;
+        _checkImageView.contentMode = UIViewContentModeScaleAspectFit;
+
+        _avatarImageView = [[UIImageView alloc] init];
+        _avatarImageView.translatesAutoresizingMaskIntoConstraints = NO;
+        _avatarImageView.contentMode = UIViewContentModeScaleAspectFill;
+        _avatarImageView.layer.cornerRadius = 6.0;
+        _avatarImageView.clipsToBounds = YES;
+
+        _nameLabel = [[UILabel alloc] init];
+        _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _nameLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+        _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        [self.contentView addSubview:_checkImageView];
+        [self.contentView addSubview:_avatarImageView];
+        [self.contentView addSubview:_nameLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_checkImageView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+            [_checkImageView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_checkImageView.widthAnchor constraintEqualToConstant:24.0],
+            [_checkImageView.heightAnchor constraintEqualToConstant:24.0],
+
+            [_avatarImageView.leadingAnchor constraintEqualToAnchor:_checkImageView.trailingAnchor constant:12.0],
+            [_avatarImageView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_avatarImageView.widthAnchor constraintEqualToConstant:40.0],
+            [_avatarImageView.heightAnchor constraintEqualToConstant:40.0],
+
+            [_nameLabel.leadingAnchor constraintEqualToAnchor:_avatarImageView.trailingAnchor constant:12.0],
+            [_nameLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+            [_nameLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+        ]];
+    }
+    return self;
+}
+
+- (void)configureWithEntry:(MFContactEntry *)entry selected:(BOOL)selected {
+    self.representedUsername = entry.username;
+    self.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
+    self.nameLabel.text = entry.displayName;
+    self.nameLabel.textColor = MFAutoForwardWeChatColor(@"labelColor", UIColor.labelColor);
+
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:22.0 weight:UIImageSymbolWeightRegular];
+    if (selected) {
+        self.checkImageView.image = [UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:symCfg];
+        self.checkImageView.tintColor = MFAutoForwardWeChatGreen();
+    } else {
+        self.checkImageView.image = [UIImage systemImageNamed:@"circle" withConfiguration:symCfg];
+        self.checkImageView.tintColor = MFAutoForwardWeChatColor(@"tertiaryLabelColor", UIColor.tertiaryLabelColor);
+    }
+
+    UIImage *syncAvatar = MFResolveSyncWeChatAvatar(entry.username);
+    if (syncAvatar) {
+        self.avatarImageView.image = syncAvatar;
+    } else {
+        self.avatarImageView.image = MFAvatarPlaceholderImage(entry.displayName, entry.username);
+        NSString *expectedUsername = entry.username;
+        __weak typeof(self) weakSelf = self;
+        MFResolveWeChatAvatarForEntry(entry, ^(UIImage * _Nullable image) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !image) return;
+            if ([strongSelf.representedUsername isEqualToString:expectedUsername]) {
+                strongSelf.avatarImageView.image = image;
+            }
+        });
+    }
+}
+
+@end
+
+@interface MFWeChatFriendPickerViewController : UITableViewController <UISearchResultsUpdating>
+@property (nonatomic, copy) void (^onConfirm)(NSArray<NSDictionary<NSString *, NSString *> *> *selected);
+@property (nonatomic, copy) NSArray<MFContactEntry *> *allFriends;
+@property (nonatomic, copy) NSArray<NSString *> *sectionTitles;
+@property (nonatomic, copy) NSArray<NSArray<MFContactEntry *> *> *sectionEntries;
+@property (nonatomic, copy) NSArray<MFContactEntry *> *filteredFriends;
+@property (nonatomic, assign) BOOL isSearching;
+@property (nonatomic, strong) NSMutableSet<NSString *> *selectedUsernames;
+@property (nonatomic, strong) UISearchController *searchController;
+@property (nonatomic, strong) UIBarButtonItem *doneButtonItem;
+@end
+
+@implementation MFWeChatFriendPickerViewController
+
+static NSString * const kMFContactPickerCellID = @"MFContactPickerCell";
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _selectedUsernames = [NSMutableSet set];
     }
     return self;
 }
 
+- (void)applyTheme {
+    UIColor *bg = MFAutoForwardWeChatColor(@"backgroundColor", UIColor.systemBackgroundColor);
+    self.tableView.backgroundColor = bg;
+    self.tableView.separatorColor = MFAutoForwardWeChatColor(@"seperatorColor", UIColor.separatorColor);
+    self.tableView.sectionIndexColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
+    self.tableView.sectionIndexBackgroundColor = UIColor.clearColor;
+}
+
+- (void)updateDoneButtonTitle {
+    NSUInteger count = self.selectedUsernames.count;
+    self.doneButtonItem.title = count > 0
+        ? [NSString stringWithFormat:@"完成(%lu)", (unsigned long)count]
+        : @"完成";
+}
+
+- (void)buildIndexedSectionsFromFriends:(NSArray<MFContactEntry *> *)friends {
+    UILocalizedIndexedCollation *collation = [UILocalizedIndexedCollation currentCollation];
+    NSUInteger sectionCount = collation.sectionTitles.count;
+    NSMutableArray<NSMutableArray<MFContactEntry *> *> *buckets = [NSMutableArray arrayWithCapacity:sectionCount];
+    for (NSUInteger i = 0; i < sectionCount; i++) {
+        [buckets addObject:[NSMutableArray array]];
+    }
+    for (MFContactEntry *entry in friends) {
+        NSInteger idx = [collation sectionForObject:entry collationStringSelector:@selector(displayName)];
+        if (idx >= 0 && (NSUInteger)idx < sectionCount) {
+            [buckets[(NSUInteger)idx] addObject:entry];
+        }
+    }
+
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<NSArray<MFContactEntry *> *> *sections = [NSMutableArray array];
+    for (NSUInteger i = 0; i < sectionCount; i++) {
+        if (buckets[i].count == 0) continue;
+        NSArray<MFContactEntry *> *sorted = [collation sortedArrayFromArray:buckets[i]
+                                                    collationStringSelector:@selector(displayName)];
+        [titles addObject:collation.sectionTitles[i]];
+        [sections addObject:sorted];
+    }
+    self.sectionTitles = titles;
+    self.sectionEntries = sections;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"选择微信好友";
+    self.title = @"选择好友";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.tableView.backgroundColor = MFAutoForwardWeChatColor(@"backgroundColor", UIColor.systemGroupedBackgroundColor);
-    self.tableView.separatorColor = MFAutoForwardWeChatColor(@"seperatorColor", UIColor.separatorColor);
+    self.tableView.rowHeight = 56.0;
+    self.tableView.separatorInset = UIEdgeInsetsMake(0.0, 104.0, 0.0, 0.0);
+    self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.tableView registerClass:MFContactPickerCell.class forCellReuseIdentifier:kMFContactPickerCellID];
+    [self applyTheme];
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"取消"
                                                                              style:UIBarButtonItemStylePlain
                                                                             target:self
                                                                             action:@selector(onCancel)];
-    UIBarButtonItem *doneBtn = [[UIBarButtonItem alloc] initWithTitle:@"完成"
-                                                                style:UIBarButtonItemStyleDone
-                                                               target:self
-                                                               action:@selector(onDone)];
-    doneBtn.tintColor = MFAutoForwardWeChatGreen();
-    self.navigationItem.rightBarButtonItem = doneBtn;
+    self.doneButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"完成"
+                                                           style:UIBarButtonItemStyleDone
+                                                          target:self
+                                                          action:@selector(onDone)];
+    self.doneButtonItem.tintColor = MFAutoForwardWeChatGreen();
+    self.navigationItem.rightBarButtonItem = self.doneButtonItem;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索好友昵称或备注";
+    self.searchController.searchBar.placeholder = @"搜索好友备注或昵称";
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
@@ -2202,8 +2459,19 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
         NSString *u = t[@"username"];
         if (u.length > 0) [self.selectedUsernames addObject:u];
     }
+
     self.allFriends = MFLoadAllWeChatFriends();
-    self.filteredFriends = self.allFriends;
+    [self buildIndexedSectionsFromFriends:self.allFriends];
+    self.filteredFriends = @[];
+    [self updateDoneButtonTitle];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (self.isViewLoaded && [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        [self applyTheme];
+        [self.tableView reloadData];
+    }
 }
 
 - (void)onCancel {
@@ -2212,9 +2480,19 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
 
 - (void)onDone {
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *picked = [NSMutableArray array];
-    for (NSDictionary<NSString *, NSString *> *f in self.allFriends) {
-        if ([self.selectedUsernames containsObject:f[@"username"]]) {
-            [picked addObject:f];
+    NSMutableSet<NSString *> *added = [NSMutableSet set];
+    for (MFContactEntry *f in self.allFriends) {
+        if ([self.selectedUsernames containsObject:f.username]) {
+            [picked addObject:@{@"username": f.username, @"displayName": f.displayName ?: f.username}];
+            [added addObject:f.username];
+        }
+    }
+    // Preserve any previously saved target whose username wasn't in the current list if still selected
+    for (NSDictionary<NSString *, NSString *> *existing in MFAutoForwardTargets()) {
+        NSString *u = existing[@"username"];
+        if (u.length > 0 && [self.selectedUsernames containsObject:u] && ![added containsObject:u]) {
+            [picked addObject:existing];
+            [added addObject:u];
         }
     }
     void (^cb)(NSArray<NSDictionary<NSString *, NSString *> *> *) = self.onConfirm;
@@ -2226,12 +2504,14 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
     NSString *kw = [searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (kw.length == 0) {
-        self.filteredFriends = self.allFriends;
+        self.isSearching = NO;
+        self.filteredFriends = @[];
     } else {
-        NSMutableArray *hits = [NSMutableArray array];
-        for (NSDictionary<NSString *, NSString *> *f in self.allFriends) {
-            if ([f[@"displayName"] localizedCaseInsensitiveContainsString:kw] ||
-                [f[@"username"] localizedCaseInsensitiveContainsString:kw]) {
+        self.isSearching = YES;
+        NSMutableArray<MFContactEntry *> *hits = [NSMutableArray array];
+        for (MFContactEntry *f in self.allFriends) {
+            if ([f.displayName localizedCaseInsensitiveContainsString:kw] ||
+                [f.username localizedCaseInsensitiveContainsString:kw]) {
                 [hits addObject:f];
             }
         }
@@ -2240,52 +2520,86 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
     [self.tableView reloadData];
 }
 
+- (MFContactEntry * _Nullable)entryAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.isSearching) {
+        if ((NSUInteger)indexPath.row < self.filteredFriends.count) {
+            return self.filteredFriends[(NSUInteger)indexPath.row];
+        }
+        return nil;
+    }
+    if ((NSUInteger)indexPath.section < self.sectionEntries.count) {
+        NSArray<MFContactEntry *> *rows = self.sectionEntries[(NSUInteger)indexPath.section];
+        if ((NSUInteger)indexPath.row < rows.count) {
+            return rows[(NSUInteger)indexPath.row];
+        }
+    }
+    return nil;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 1;
+    if (self.isSearching) return 1;
+    return self.sectionEntries.count > 0 ? (NSInteger)self.sectionEntries.count : 1;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return self.filteredFriends.count > 0 ? (NSInteger)self.filteredFriends.count : 1;
+    if (self.isSearching) {
+        return self.filteredFriends.count > 0 ? (NSInteger)self.filteredFriends.count : 1;
+    }
+    if (self.sectionEntries.count == 0) return 1;
+    return (NSInteger)self.sectionEntries[(NSUInteger)section].count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (self.isSearching || self.sectionTitles.count == 0) return nil;
+    return self.sectionTitles[(NSUInteger)section];
+}
+
+- (NSArray<NSString *> *)sectionIndexTitlesForTableView:(UITableView *)tableView {
+    if (self.isSearching || self.sectionTitles.count == 0) return nil;
+    return self.sectionTitles;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView sectionForSectionIndexTitle:(NSString *)title atIndex:(NSInteger)index {
+    return index;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
-    if (self.filteredFriends.count == 0) {
-        cell.textLabel.text = self.allFriends.count == 0 ? @"未读取到微信好友列表" : @"无匹配好友";
-        cell.textLabel.textColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
+    MFContactEntry *entry = [self entryAtIndexPath:indexPath];
+    if (!entry) {
+        UITableViewCell *emptyCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        emptyCell.backgroundColor = MFAutoForwardWeChatColor(@"cellBackgroundColor", UIColor.secondarySystemGroupedBackgroundColor);
+        emptyCell.textLabel.text = self.allFriends.count == 0 ? @"未读取到微信好友列表" : @"未找到匹配好友";
+        emptyCell.textLabel.textColor = MFAutoForwardWeChatColor(@"secondaryLabelColor", UIColor.secondaryLabelColor);
+        emptyCell.textLabel.textAlignment = NSTextAlignmentCenter;
+        emptyCell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return emptyCell;
     }
-    NSDictionary<NSString *, NSString *> *f = self.filteredFriends[(NSUInteger)indexPath.row];
-    cell.textLabel.text = f[@"displayName"];
-    cell.textLabel.textColor = MFAutoForwardWeChatColor(@"labelColor", UIColor.labelColor);
-    BOOL selected = [self.selectedUsernames containsObject:f[@"username"]];
-    cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    cell.tintColor = MFAutoForwardWeChatGreen();
+
+    MFContactPickerCell *cell = [tableView dequeueReusableCellWithIdentifier:kMFContactPickerCellID forIndexPath:indexPath];
+    BOOL selected = [self.selectedUsernames containsObject:entry.username];
+    [cell configureWithEntry:entry selected:selected];
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.filteredFriends.count == 0) return;
-    NSDictionary<NSString *, NSString *> *f = self.filteredFriends[(NSUInteger)indexPath.row];
-    NSString *u = f[@"username"];
-    if ([self.selectedUsernames containsObject:u]) {
-        [self.selectedUsernames removeObject:u];
+    MFContactEntry *entry = [self entryAtIndexPath:indexPath];
+    if (!entry) return;
+    if ([self.selectedUsernames containsObject:entry.username]) {
+        [self.selectedUsernames removeObject:entry.username];
     } else {
-        [self.selectedUsernames addObject:u];
+        [self.selectedUsernames addObject:entry.username];
     }
+    [self updateDoneButtonTitle];
     [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 @end
 
-#pragma mark - Watched Friends Management Page (Native WeChat Picker + List)
+#pragma mark - Watched Friends Management Page
 
 @interface MFAutoForwardTargetsViewController : UITableViewController
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *targets;
-@property (nonatomic, weak) UIViewController *activeNativePicker;
 @end
 
 @implementation MFAutoForwardTargetsViewController
@@ -2353,93 +2667,20 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)presentNativeWeChatContactPicker {
-    Class pickerCls = NSClassFromString(@"MultiSelectContactsViewController");
-    UIViewController *pickerVC = nil;
-    if (pickerCls && [pickerCls isSubclassOfClass:UIViewController.class]) {
-        @try {
-            pickerVC = [[pickerCls alloc] init];
-        } @catch (__unused NSException *e) {
-            pickerVC = nil;
-        }
-    }
-
-    if (pickerVC) {
-        MFSafeSetValue(pickerVC, @"setM_delegate:", self);
-        MFSafeSetValue(pickerVC, @"setDelegate:", self);
-        MFSafeSetIntegerArg(pickerVC, @"setM_uiScene:", 0);
-        MFSafeSetIntegerArg(pickerVC, @"setM_bShowRadarCreateRoom:", 0);
-        MFSafeSetIntegerArg(pickerVC, @"setM_bMultiSelect:", 1);
-        MFSafeSetIntegerArg(pickerVC, @"setM_bKeepCurViewAfterSelect:", 0);
-
-        UIViewController *nav = nil;
-        Class mmNavCls = NSClassFromString(@"MMUINavigationController");
-        if (mmNavCls && [mmNavCls isSubclassOfClass:UINavigationController.class]) {
-            nav = [[mmNavCls alloc] initWithRootViewController:pickerVC];
-        } else {
-            nav = [[UINavigationController alloc] initWithRootViewController:pickerVC];
-        }
-        nav.modalPresentationStyle = UIModalPresentationFullScreen;
-        self.activeNativePicker = nav;
-        MFDiagnosticLog(@"AutoForward presenting native MultiSelectContactsViewController");
-        [self presentViewController:nav animated:YES completion:nil];
-        return;
-    }
-
-    MFDiagnosticLog(@"AutoForward MultiSelectContactsViewController unavailable, using fallback contact picker");
-    MFFallbackContactPickerViewController *fallback = [[MFFallbackContactPickerViewController alloc] init];
+- (void)presentWeChatFriendPicker {
+    MFWeChatFriendPickerViewController *picker = [[MFWeChatFriendPickerViewController alloc] init];
     __weak typeof(self) weakSelf = self;
-    fallback.onConfirm = ^(NSArray<NSDictionary<NSString *, NSString *> *> *selected) {
+    picker.onConfirm = ^(NSArray<NSDictionary<NSString *, NSString *> *> *selected) {
         MFSetAutoForwardTargets(selected);
         MFAutoForwardRefreshSchedule();
+        MFDiagnosticLog(@"AutoForward updated targets from friend picker (total=%lu)",
+                        (unsigned long)selected.count);
         [weakSelf reloadTargets];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:fallback];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    MFDiagnosticLog(@"AutoForward presenting MFWeChatFriendPickerViewController");
     [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)handleNativePickedContacts:(NSArray * _Nullable)contacts {
-    NSString *selfUsername = MFGetSelfUsername();
-    NSMutableArray<NSDictionary<NSString *, NSString *> *> *picked = [NSMutableArray array];
-    for (id obj in contacts) {
-        NSDictionary<NSString *, NSString *> *dict = MFContactDictFromObject(obj, selfUsername);
-        if (dict) [picked addObject:dict];
-    }
-    if (picked.count > 0) {
-        MFAutoForwardAddTargets(picked);
-        MFAutoForwardRefreshSchedule();
-        MFDiagnosticLog(@"AutoForward added %lu friend(s) from native picker (total=%lu)",
-                        (unsigned long)picked.count,
-                        (unsigned long)MFAutoForwardTargets().count);
-    }
-    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
-    if (presented) {
-        [presented dismissViewControllerAnimated:YES completion:^{
-            [self reloadTargets];
-        }];
-    } else {
-        [self reloadTargets];
-    }
-}
-
-// Native MultiSelectContactsViewControllerDelegate callbacks
-- (void)onMultiSelectContactReturn:(NSArray *)contacts {
-    [self handleNativePickedContacts:contacts];
-}
-
-- (void)onMultiSelectContactReturn:(NSArray *)contacts selectContactFromGroup:(__unused id)group type:(__unused unsigned int)type {
-    [self handleNativePickedContacts:contacts];
-}
-
-- (void)onMultiSelectContactCancelForSns {
-    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
-    [presented dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (void)onMultiSelectContactViewControllerCancel {
-    UIViewController *presented = self.presentedViewController ?: self.activeNativePicker;
-    [presented dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -2497,7 +2738,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *MFLoadAllWeChatFriends(v
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0 && indexPath.row == 0) {
-        [self presentNativeWeChatContactPicker];
+        [self presentWeChatFriendPicker];
     }
 }
 
