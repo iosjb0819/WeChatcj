@@ -838,6 +838,113 @@ static UIImage * _Nullable MFGetCachedNativeImage(MFMediaAsset *asset) {
     return nil;
 }
 
+static id _Nullable MFGetWCVideoDownloadCDNMgr(id _Nullable facade) {
+    if (facade) {
+        SEL cdnSel = NSSelectorFromString(@"videoDownloadCdnMgrForCategory:");
+        @try {
+            NSMethodSignature *sig = [facade methodSignatureForSelector:cdnSel];
+            if (sig && sig.numberOfArguments == 3 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+                const char *a1 = [sig getArgumentTypeAtIndex:2];
+                id mgr = nil;
+                if (a1 && (a1[0] == 'i' || a1[0] == 'I')) {
+                    mgr = ((id (*)(id, SEL, int))objc_msgSend)(facade, cdnSel, 0);
+                } else {
+                    mgr = ((id (*)(id, SEL, long long))objc_msgSend)(facade, cdnSel, 0);
+                }
+                if (mgr) return mgr;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return MFGetMMService(@"WCDownloadVideoCDNMgr");
+}
+
+static id _Nullable MFStartMediaDownloaderForVideo(id _Nullable dataItem, id rawMediaItem) {
+    if (!rawMediaItem) return nil;
+    Class dlCls = NSClassFromString(@"WCMediaDownloader");
+    if (!dlCls) return nil;
+    id downloader = nil;
+    SEL initBoth = NSSelectorFromString(@"initWithDataItem:mediaItem:");
+    SEL initVid = NSSelectorFromString(@"initWithVideoMediaItem:");
+    if (dataItem && MFIsConcreteInstanceMethod(dlCls, initBoth)) {
+        @try {
+            downloader = ((id (*)(id, SEL, id, id))objc_msgSend)([dlCls alloc], initBoth, dataItem, rawMediaItem);
+        } @catch (__unused NSException *e) { downloader = nil; }
+    }
+    if (!downloader && MFIsConcreteInstanceMethod(dlCls, initVid)) {
+        @try {
+            downloader = ((id (*)(id, SEL, id))objc_msgSend)([dlCls alloc], initVid, rawMediaItem);
+        } @catch (__unused NSException *e) { downloader = nil; }
+    }
+    if (!downloader) return nil;
+    SEL startSel = NSSelectorFromString(@"Video_startDownload");
+    if (MFIsConcreteInstanceMethod(object_getClass(downloader), startSel)) {
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(downloader, startSel);
+            MFDiagnosticLog(@"Video download invoked WCMediaDownloader -Video_startDownload");
+            return downloader;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+static void MFClearMediaDownloaderOnMain(id _Nullable downloader) {
+    if (!downloader) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SEL clearSel = NSSelectorFromString(@"clear");
+        if (MFIsConcreteInstanceMethod(object_getClass(downloader), clearSel)) {
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(downloader, clearSel);
+            } @catch (__unused NSException *e) {}
+        }
+    });
+}
+
+static BOOL MFStartNativeVideoDownload(id _Nullable dataItem, MFMediaAsset *asset, id * _Nullable outDownloader) {
+    id raw = asset.rawItem;
+    if (!raw) return NO;
+    __block BOOL triggered = NO;
+    __block id createdDownloader = nil;
+    void (^work)(void) = ^{
+        id facade = MFGetWCFacadeService();
+        id videoCdnMgr = MFGetWCVideoDownloadCDNMgr(facade);
+        if (videoCdnMgr) {
+            SEL startSel = NSSelectorFromString(@"StartDownloadVideo:");
+            @try {
+                NSMethodSignature *sig = [videoCdnMgr methodSignatureForSelector:startSel];
+                if (sig && sig.numberOfArguments == 3) {
+                    unsigned long long ret = ((unsigned long long (*)(id, SEL, id))objc_msgSend)(videoCdnMgr, startSel, raw);
+                    MFDiagnosticLog(@"VideoCDN StartDownloadVideo: ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
+                    triggered = YES;
+                }
+            } @catch (__unused NSException *e) {}
+            if (!triggered) {
+                SEL modeSel = NSSelectorFromString(@"StartDownloadVideo:DownloadMode:");
+                @try {
+                    NSMethodSignature *sig = [videoCdnMgr methodSignatureForSelector:modeSel];
+                    if (sig && sig.numberOfArguments == 4) {
+                        unsigned long long ret = ((unsigned long long (*)(id, SEL, id, unsigned long long))objc_msgSend)(videoCdnMgr, modeSel, raw, 0);
+                        MFDiagnosticLog(@"VideoCDN StartDownloadVideo:DownloadMode:0 ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
+                        triggered = YES;
+                    }
+                } @catch (__unused NSException *e) {}
+            }
+        }
+        if (!triggered) {
+            createdDownloader = MFStartMediaDownloaderForVideo(dataItem, raw);
+            if (createdDownloader) triggered = YES;
+        }
+    };
+    if (NSThread.isMainThread) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    if (outDownloader && createdDownloader) {
+        *outDownloader = createdDownloader;
+    }
+    return triggered;
+}
+
 static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
     id raw = asset.rawItem;
     if (!raw) return NO;
@@ -1010,28 +1117,26 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
             NSString *srcPath = MFResolveLiveLocalPath(first, YES);
+            id activeDownloader = nil;
             if (!srcPath && first) {
-                if (MFTriggerOnDemandNativeDownload(first, YES)) {
-                    BOOL triedFallbackType = NO;
-                    for (int attempt = 0; attempt < 120 && !srcPath && !cancelToken.cancelled; attempt++) {
-                        [NSThread sleepForTimeInterval:0.25];
+                if (MFStartNativeVideoDownload(payload.rawDataItem, first, &activeDownloader)) {
+                    BOOL triedMediaDownloader = (activeDownloader != nil);
+                    for (int attempt = 0; attempt < 150 && !srcPath && !cancelToken.cancelled; attempt++) {
+                        [NSThread sleepForTimeInterval:0.20];
                         srcPath = MFResolveLiveLocalPath(first, YES);
                         if (srcPath) break;
 
                         unsigned long long tmpBytes = MFResolveTempDownloadBytes(first);
-                        if (!triedFallbackType && attempt == 12 && tmpBytes == 0) {
-                            triedFallbackType = YES;
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                id facade = MFGetWCFacadeService();
-                                id dlMgr = MFGetWCDownloadMgr(facade);
-                                if (dlMgr && first.rawItem) {
-                                    MFInvokeDownloadMediaWithType(dlMgr, first.rawItem, 21);
-                                }
-                                MFLogDownloadDiscoveryOnce(facade, dlMgr, first.rawItem);
+                        if (!triedMediaDownloader && attempt == 8 && tmpBytes == 0 && first.rawItem) {
+                            triedMediaDownloader = YES;
+                            __block id fallbackDl = nil;
+                            dispatch_sync(dispatch_get_main_queue(), ^{
+                                fallbackDl = MFStartMediaDownloaderForVideo(payload.rawDataItem, first.rawItem);
                             });
+                            activeDownloader = fallbackDl;
                         }
                         if (loadingAlert && (attempt % 2 == 1)) {
-                            int elapsedSec = (attempt + 1) / 4;
+                            int elapsedSec = (attempt + 1) / 5;
                             NSString *msg = tmpBytes > 0
                                 ? [NSString stringWithFormat:@"正在下载视频… %.1f MB", (double)tmpBytes / (1024.0 * 1024.0)]
                                 : (elapsedSec >= 2 ? [NSString stringWithFormat:@"正在获取素材… %d秒", elapsedSec] : @"正在获取素材…");
@@ -1043,6 +1148,10 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                         }
                     }
                 }
+            }
+            if (activeDownloader) {
+                MFClearMediaDownloaderOnMain(activeDownloader);
+                activeDownloader = nil;
             }
             if (!cancelToken.cancelled) {
                 if (MFValidLocalFileSize(srcPath) > 1024) {
