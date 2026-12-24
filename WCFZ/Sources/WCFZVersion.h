@@ -1,5 +1,5 @@
 #define WCFZ_NAME @"WCFZ"
-#define WCFZ_VERSION @"1.0.6-test"
-#define WCFZ_VERSION_C "1.0.6-test"
+#define WCFZ_VERSION @"1.0.7-test"
+#define WCFZ_VERSION_C "1.0.7-test"
 #define WCFZ_TARGET_WECHAT "8.0.81"
-#define WCFZ_VERSION_LABEL @"1.0.6-test"
+#define WCFZ_VERSION_LABEL @"1.0.7-test"

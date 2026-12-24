@@ -905,6 +905,11 @@ static BOOL MFStartNativeVideoDownload(id _Nullable dataItem, MFMediaAsset *asse
     __block BOOL triggered = NO;
     __block id createdDownloader = nil;
     void (^work)(void) = ^{
+        createdDownloader = MFStartMediaDownloaderForVideo(dataItem, raw);
+        if (createdDownloader) {
+            triggered = YES;
+            return;
+        }
         id facade = MFGetWCFacadeService();
         id videoCdnMgr = MFGetWCVideoDownloadCDNMgr(facade);
         if (videoCdnMgr) {
@@ -913,7 +918,7 @@ static BOOL MFStartNativeVideoDownload(id _Nullable dataItem, MFMediaAsset *asse
                 NSMethodSignature *sig = [videoCdnMgr methodSignatureForSelector:startSel];
                 if (sig && sig.numberOfArguments == 3) {
                     unsigned long long ret = ((unsigned long long (*)(id, SEL, id))objc_msgSend)(videoCdnMgr, startSel, raw);
-                    MFDiagnosticLog(@"VideoCDN StartDownloadVideo: ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
+                    MFDiagnosticLog(@"VideoCDN fallback StartDownloadVideo: ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
                     triggered = YES;
                 }
             } @catch (__unused NSException *e) {}
@@ -923,15 +928,11 @@ static BOOL MFStartNativeVideoDownload(id _Nullable dataItem, MFMediaAsset *asse
                     NSMethodSignature *sig = [videoCdnMgr methodSignatureForSelector:modeSel];
                     if (sig && sig.numberOfArguments == 4) {
                         unsigned long long ret = ((unsigned long long (*)(id, SEL, id, unsigned long long))objc_msgSend)(videoCdnMgr, modeSel, raw, 0);
-                        MFDiagnosticLog(@"VideoCDN StartDownloadVideo:DownloadMode:0 ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
+                        MFDiagnosticLog(@"VideoCDN fallback StartDownloadVideo:DownloadMode:0 ret=%llu on %@", ret, NSStringFromClass(object_getClass(videoCdnMgr)));
                         triggered = YES;
                     }
                 } @catch (__unused NSException *e) {}
             }
-        }
-        if (!triggered) {
-            createdDownloader = MFStartMediaDownloaderForVideo(dataItem, raw);
-            if (createdDownloader) triggered = YES;
         }
     };
     if (NSThread.isMainThread) {
@@ -1025,6 +1026,11 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
     return triggered;
 }
 
+static BOOL MFHasCachedImageWithoutDecoding(MFMediaAsset *asset) {
+    if (!asset) return NO;
+    return MFResolveLiveLocalPath(asset, NO).length > 0;
+}
+
 static BOOL MFNeedsOnDemandDownload(MFForwardPayload *payload) {
     if (payload.kind == MFContentKindVideo) {
         MFMediaAsset *first = payload.mediaAssets.firstObject;
@@ -1032,7 +1038,7 @@ static BOOL MFNeedsOnDemandDownload(MFForwardPayload *payload) {
     }
     if (payload.kind == MFContentKindImages || payload.kind == MFContentKindLivePhoto) {
         for (MFMediaAsset *asset in payload.mediaAssets) {
-            if (!MFGetCachedNativeImage(asset)) return YES;
+            if (!MFHasCachedImageWithoutDecoding(asset)) return YES;
         }
     }
     return NO;
@@ -1079,18 +1085,61 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
         NSString *preparedVideoPath = nil;
 
         if (payload.kind == MFContentKindImages || payload.kind == MFContentKindLivePhoto) {
-            for (MFMediaAsset *asset in payload.mediaAssets) {
-                if (cancelToken.cancelled) break;
-                UIImage *img = MFGetCachedNativeImage(asset);
-                if (!img) {
-                    if (MFTriggerOnDemandNativeDownload(asset, NO)) {
-                        for (int attempt = 0; attempt < 48 && !img && !cancelToken.cancelled; attempt++) {
-                            [NSThread sleepForTimeInterval:0.25];
-                            img = MFGetCachedNativeImage(asset);
+            NSArray<MFMediaAsset *> *assets = payload.mediaAssets;
+            NSUInteger totalCount = assets.count;
+            NSMutableArray<NSNumber *> *pendingIndices = [NSMutableArray array];
+            for (NSUInteger i = 0; i < totalCount; i++) {
+                if (!MFHasCachedImageWithoutDecoding(assets[i])) {
+                    [pendingIndices addObject:@(i)];
+                }
+            }
+
+            if (pendingIndices.count > 0 && !cancelToken.cancelled) {
+                __block NSUInteger triggeredCount = 0;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    for (NSNumber *idxNum in pendingIndices) {
+                        if (cancelToken.cancelled) break;
+                        if (MFTriggerOnDemandNativeDownload(assets[idxNum.unsignedIntegerValue], NO)) {
+                            triggeredCount++;
                         }
                     }
+                });
+
+                if (triggeredCount > 0 && !cancelToken.cancelled) {
+                    NSMutableSet<NSNumber *> *remaining = [NSMutableSet setWithArray:pendingIndices];
+                    for (int attempt = 0; attempt < 125 && remaining.count > 0 && !cancelToken.cancelled; attempt++) {
+                        [NSThread sleepForTimeInterval:0.08];
+                        NSMutableArray<NSNumber *> *doneNow = [NSMutableArray array];
+                        for (NSNumber *idxNum in remaining) {
+                            if (MFHasCachedImageWithoutDecoding(assets[idxNum.unsignedIntegerValue])) {
+                                [doneNow addObject:idxNum];
+                            }
+                        }
+                        for (NSNumber *idxNum in doneNow) {
+                            [remaining removeObject:idxNum];
+                        }
+                        if (loadingAlert && totalCount > 1 && (attempt % 4 == 3 || remaining.count == 0)) {
+                            NSUInteger readyCount = totalCount - remaining.count;
+                            NSString *msg = [NSString stringWithFormat:@"正在加载图片… %lu/%lu",
+                                             (unsigned long)readyCount,
+                                             (unsigned long)totalCount];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (!cancelToken.cancelled && loadingAlert) {
+                                    loadingAlert.message = msg;
+                                }
+                            });
+                        }
+                    }
+                    MFDiagnosticLog(@"Concurrent image batch done: total=%lu triggered=%lu remaining=%lu",
+                                    (unsigned long)totalCount,
+                                    (unsigned long)triggeredCount,
+                                    (unsigned long)remaining.count);
                 }
+            }
+
+            for (MFMediaAsset *asset in assets) {
                 if (cancelToken.cancelled) break;
+                UIImage *img = MFGetCachedNativeImage(asset);
                 if (!img && asset.imageURL.length > 0) {
                     NSData *data = MFLoadDataForURLString(asset.imageURL);
                     if (data.length > 0) img = [UIImage imageWithData:data];
@@ -1113,7 +1162,7 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                 id mediaObj = MFBuildNativeImageObject(img, livePath);
                 if (mediaObj) [preparedImages addObject:mediaObj];
             }
-            MFDiagnosticLog(@"Prepared images count=%lu/%lu", (unsigned long)preparedImages.count, (unsigned long)payload.mediaAssets.count);
+            MFDiagnosticLog(@"Prepared images count=%lu/%lu", (unsigned long)preparedImages.count, (unsigned long)totalCount);
         } else if (payload.kind == MFContentKindVideo) {
             MFMediaAsset *first = payload.mediaAssets.firstObject;
             NSString *srcPath = MFResolveLiveLocalPath(first, YES);
@@ -1121,13 +1170,13 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
             if (!srcPath && first) {
                 if (MFStartNativeVideoDownload(payload.rawDataItem, first, &activeDownloader)) {
                     BOOL triedMediaDownloader = (activeDownloader != nil);
-                    for (int attempt = 0; attempt < 150 && !srcPath && !cancelToken.cancelled; attempt++) {
-                        [NSThread sleepForTimeInterval:0.20];
+                    for (int attempt = 0; attempt < 300 && !srcPath && !cancelToken.cancelled; attempt++) {
+                        [NSThread sleepForTimeInterval:0.10];
                         srcPath = MFResolveLiveLocalPath(first, YES);
                         if (srcPath) break;
 
                         unsigned long long tmpBytes = MFResolveTempDownloadBytes(first);
-                        if (!triedMediaDownloader && attempt == 8 && tmpBytes == 0 && first.rawItem) {
+                        if (!triedMediaDownloader && attempt == 15 && tmpBytes == 0 && first.rawItem) {
                             triedMediaDownloader = YES;
                             __block id fallbackDl = nil;
                             dispatch_sync(dispatch_get_main_queue(), ^{
@@ -1135,8 +1184,8 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                             });
                             activeDownloader = fallbackDl;
                         }
-                        if (loadingAlert && (attempt % 2 == 1)) {
-                            int elapsedSec = (attempt + 1) / 5;
+                        if (loadingAlert && (attempt % 4 == 3)) {
+                            int elapsedSec = (attempt + 1) / 10;
                             NSString *msg = tmpBytes > 0
                                 ? [NSString stringWithFormat:@"正在下载视频… %.1f MB", (double)tmpBytes / (1024.0 * 1024.0)]
                                 : (elapsedSec >= 2 ? [NSString stringWithFormat:@"正在获取素材… %d秒", elapsedSec] : @"正在获取素材…");
