@@ -3119,6 +3119,75 @@ static BOOL MFInvokeOneIntRefreshSelector(id target, NSString *selName, NSIntege
     return NO;
 }
 
+static BOOL MFInvokeOneObjectArgRefreshSelector(id target, NSString *selName, id arg) {
+    if (!target || !arg || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3 || !sig.methodReturnType) return NO;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a || a[0] != '@') return NO;
+        char r = sig.methodReturnType[0];
+        if (r == 'v') {
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+            return YES;
+        } else if (r == 'B' || r == 'c' || r == 'i' || r == 'I' || r == 'q' || r == 'Q' || r == 'l' || r == 'L') {
+            (void)((long long (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+            return YES;
+        } else if (r == '@') {
+            (void)((id (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+            return YES;
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static id _Nullable MFInvokeOneObjectArgReturningObject(id target, NSString *selName, id arg) {
+    if (!target || !arg || selName.length == 0) return nil;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3 || !sig.methodReturnType || sig.methodReturnType[0] != '@') return nil;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a || a[0] != '@') return nil;
+        return ((id (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static NSArray * _Nullable MFInvokeFetchCachedDataItemsForUsername(id tlMgr, NSString *username, unsigned int maxCount) {
+    if (!tlMgr || username.length == 0) return nil;
+    SEL sel = NSSelectorFromString(@"fetchCachedDataItemsForUsername:withMaxCount:");
+    @try {
+        NSMethodSignature *sig = [tlMgr methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 4 || !sig.methodReturnType || sig.methodReturnType[0] != '@') return nil;
+        const char *a1 = [sig getArgumentTypeAtIndex:2];
+        const char *a2 = [sig getArgumentTypeAtIndex:3];
+        if (!a1 || a1[0] != '@' || !a2) return nil;
+        id res = nil;
+        if (a2[0] == 'I' || a2[0] == 'i') {
+            res = ((id (*)(id, SEL, id, unsigned int))objc_msgSend)(tlMgr, sel, username, maxCount);
+        } else {
+            res = ((id (*)(id, SEL, id, NSUInteger))objc_msgSend)(tlMgr, sel, username, (NSUInteger)maxCount);
+        }
+        return [res isKindOfClass:NSArray.class] ? (NSArray *)res : nil;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static id _Nullable MFGetObjectIvarNamed(id _Nullable obj, const char *ivarName) {
+    if (!obj || !ivarName) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) return nil;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || enc[0] != '@') return nil;
+    @try {
+        return object_getIvar(obj, iv);
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
 static id _Nullable MFGetWCTimeLineMgr(id _Nullable facade) {
     id mgr = MFGetMMService(@"WCTimelineMgr") ?: MFGetMMService(@"WCTimeLineMgr");
     if (mgr) return mgr;
@@ -3218,6 +3287,7 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
 @property (nonatomic, assign) BOOL isProcessing;
 @property (nonatomic, assign) NSTimeInterval lastPublishAt;
 @property (nonatomic, assign) BOOL observersRegistered;
+@property (nonatomic, assign) NSUInteger homepagePollCursor;
 + (instancetype)shared;
 - (void)refreshSchedule;
 - (void)inspectDataItem:(id _Nullable)dataItem;
@@ -3374,10 +3444,60 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
         MFLogTimelineDiscoveryOnce(facade, tlMgr);
     }
 
+    // Silently refresh watched friends' personal Moments albums so folded (微商折叠) posts are never missed.
+    if (facade) {
+        NSArray<NSDictionary<NSString *, NSString *> *> *watched = MFAutoForwardTargets();
+        NSUInteger total = watched.count;
+        NSUInteger batch = MIN(total, (NSUInteger)5);
+        static BOOL loggedHomepageRefresh = NO;
+        for (NSUInteger i = 0; i < batch; i++) {
+            NSUInteger idx = (self.homepagePollCursor + i) % total;
+            NSString *u = watched[idx][@"username"];
+            if (u.length == 0) continue;
+            if (MFInvokeOneObjectArgRefreshSelector(facade, @"updateHomePageHead:", u)) {
+                if (!loggedHomepageRefresh) {
+                    loggedHomepageRefresh = YES;
+                    MFDiagnosticLog(@"AutoForward homepage refresh hit updateHomePageHead: for %@", u);
+                }
+            }
+        }
+        if (total > 0) {
+            self.homepagePollCursor = (self.homepagePollCursor + batch) % total;
+        }
+    }
+
     [self scanCachedTimelineItems];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self scanCachedTimelineItems];
     });
+}
+
+- (NSUInteger)inspectCandidateCollection:(id _Nullable)obj maxItems:(NSUInteger)maxItems {
+    if (!obj) return 0;
+    NSUInteger inspected = 0;
+    if ([obj isKindOfClass:NSArray.class]) {
+        NSArray *items = (NSArray *)obj;
+        NSUInteger limit = MIN(items.count, maxItems);
+        for (NSUInteger i = 0; i < limit; i++) {
+            id item = items[i];
+            if (MFIsWCDataItem(item)) {
+                [self inspectDataItem:item];
+                inspected++;
+            }
+        }
+    } else if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        for (id val in dict.allValues) {
+            if (inspected >= maxItems) break;
+            if (MFIsWCDataItem(val)) {
+                [self inspectDataItem:val];
+                inspected++;
+            } else if ([val isKindOfClass:NSArray.class]) {
+                inspected += [self inspectCandidateCollection:val maxItems:(maxItems - inspected)];
+            }
+        }
+    }
+    return inspected;
 }
 
 - (BOOL)scanItemsFromSource:(id _Nullable)source {
@@ -3413,20 +3533,14 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
 
     for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems", @"getAllDataItem", @"m_arrData", @"dataList", @"dataItems"]) {
         id res = MFSafeValue(source, arrSel);
-        if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
-            NSArray *items = (NSArray *)res;
-            if (MFIsWCDataItem(items.firstObject)) {
-                NSUInteger limit = MIN(items.count, (NSUInteger)40);
-                for (NSUInteger i = 0; i < limit; i++) {
-                    [self inspectDataItem:items[i]];
-                }
-                if (!loggedScanHit) {
-                    loggedScanHit = YES;
-                    MFDiagnosticLog(@"AutoForward scanned %lu item(s) via %@ on %@",
-                                    (unsigned long)limit, arrSel, NSStringFromClass(object_getClass(source)));
-                }
-                return YES;
+        NSUInteger inspected = [self inspectCandidateCollection:res maxItems:40];
+        if (inspected > 0) {
+            if (!loggedScanHit) {
+                loggedScanHit = YES;
+                MFDiagnosticLog(@"AutoForward scanned %lu item(s) via %@ on %@",
+                                (unsigned long)inspected, arrSel, NSStringFromClass(object_getClass(source)));
             }
+            return YES;
         }
     }
 
@@ -3434,27 +3548,21 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
     unsigned int ivCount = 0;
     Ivar *ivars = class_copyIvarList(cls, &ivCount);
     BOOL foundByIvar = NO;
-    for (unsigned int i = 0; i < ivCount && !foundByIvar; i++) {
+    for (unsigned int i = 0; i < ivCount; i++) {
         const char *name = ivar_getName(ivars[i]);
         const char *enc = ivar_getTypeEncoding(ivars[i]);
         if (!name || !enc || enc[0] != '@') continue;
         if (strstr(name, "delegate") || strstr(name, "Delegate") || strstr(name, "weak") || strstr(name, "Weak")) continue;
         @try {
             id res = object_getIvar(source, ivars[i]);
-            if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
-                NSArray *items = (NSArray *)res;
-                if (MFIsWCDataItem(items.firstObject)) {
-                    NSUInteger limit = MIN(items.count, (NSUInteger)40);
-                    for (NSUInteger j = 0; j < limit; j++) {
-                        [self inspectDataItem:items[j]];
-                    }
-                    if (!loggedScanHit) {
-                        loggedScanHit = YES;
-                        MFDiagnosticLog(@"AutoForward scanned %lu item(s) via ivar %s on %@",
-                                        (unsigned long)limit, name, NSStringFromClass(cls));
-                    }
-                    foundByIvar = YES;
+            NSUInteger inspected = [self inspectCandidateCollection:res maxItems:40];
+            if (inspected > 0) {
+                if (!loggedScanHit) {
+                    loggedScanHit = YES;
+                    MFDiagnosticLog(@"AutoForward scanned %lu item(s) via ivar %s on %@",
+                                    (unsigned long)inspected, name, NSStringFromClass(cls));
                 }
+                foundByIvar = YES;
             }
         } @catch (__unused NSException *e) {}
     }
@@ -3462,13 +3570,53 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
     return foundByIvar;
 }
 
+- (void)scanTargetHomepagesAndFoldedCachesWithFacade:(id _Nullable)facade tlMgr:(id _Nullable)tlMgr {
+    if (tlMgr) {
+        id feedsMgr = MFGetObjectIvarNamed(tlMgr, "_microMerchantFeedsMgr");
+        if (feedsMgr) [self scanItemsFromSource:feedsMgr];
+        id foldMgr = MFGetObjectIvarNamed(tlMgr, "_microMerchantFoldMgr");
+        if (foldMgr) [self scanItemsFromSource:foldMgr];
+    }
+
+    NSArray<NSDictionary<NSString *, NSString *> *> *watched = MFAutoForwardTargets();
+    static BOOL loggedHomepageHit = NO;
+    static BOOL loggedUserCacheHit = NO;
+    for (NSDictionary<NSString *, NSString *> *entry in watched) {
+        NSString *u = entry[@"username"];
+        if (u.length == 0) continue;
+        if (facade) {
+            id hpData = MFInvokeOneObjectArgReturningObject(facade, @"getHomepageData:", u);
+            NSUInteger hpCount = [self inspectCandidateCollection:hpData maxItems:20];
+            if (hpCount == 0 && hpData && ![hpData isKindOfClass:NSArray.class]) {
+                [self scanItemsFromSource:hpData];
+            }
+            if (hpCount > 0 && !loggedHomepageHit) {
+                loggedHomepageHit = YES;
+                MFDiagnosticLog(@"AutoForward homepage scan hit %lu item(s) for %@", (unsigned long)hpCount, u);
+            }
+        }
+        if (tlMgr) {
+            NSArray *cached = MFInvokeFetchCachedDataItemsForUsername(tlMgr, u, 20);
+            NSUInteger cCount = [self inspectCandidateCollection:cached maxItems:20];
+            if (cCount > 0 && !loggedUserCacheHit) {
+                loggedUserCacheHit = YES;
+                MFDiagnosticLog(@"AutoForward userCache scan hit %lu item(s) for %@", (unsigned long)cCount, u);
+            }
+        }
+    }
+}
+
 - (void)scanCachedTimelineItems {
     if (!MFIsAutoForwardEnabled() || MFAutoForwardTargets().count == 0) return;
     id facade = MFGetWCFacadeService();
     id tlMgr = MFGetWCTimeLineMgr(facade);
-    if ([self scanItemsFromSource:tlMgr]) return;
-    if ([self scanItemsFromSource:facade]) return;
-    MFLogTimelineDiscoveryOnce(facade, tlMgr);
+    BOOL scannedTL = [self scanItemsFromSource:tlMgr];
+    [self scanTargetHomepagesAndFoldedCachesWithFacade:facade tlMgr:tlMgr];
+    if (!scannedTL) {
+        if (![self scanItemsFromSource:facade]) {
+            MFLogTimelineDiscoveryOnce(facade, tlMgr);
+        }
+    }
 }
 
 - (void)inspectDataItem:(id _Nullable)dataItem {
