@@ -1372,10 +1372,470 @@ static void MFHook_OperateLayoutSubviews(id self, SEL cmd) {
 }
 
 static void (*gOrigDetailViewDidAppear)(id, SEL, BOOL) = NULL;
+static void MFRunStaticVideoDownloadDumpOnce(void);
 static void MFHook_DetailViewDidAppear(id self, SEL cmd, BOOL animated) {
     if (gOrigDetailViewDidAppear) gOrigDetailViewDidAppear(self, cmd, animated);
     id item = MFExtractDataItemFromObject(self);
     MFRecordActiveContext(self, item);
+    MFRunStaticVideoDownloadDumpOnce();
+}
+
+#pragma mark - Video Player Download Probe (One-Shot Diagnostic Capture)
+
+static int gMFProbeLogCount = 0;
+
+static BOOL MFIsIntLikeEncoding(char c) {
+    return (c == 'i' || c == 'I' || c == 'q' || c == 'Q' || c == 'l' || c == 'L' || c == 'B' || c == 'c' || c == 'C');
+}
+
+static NSString *MFMethodSigSummary(Method m) {
+    const char *name = sel_getName(method_getName(m));
+    char *ret = method_copyReturnType(m);
+    unsigned int argc = method_getNumberOfArguments(m);
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%s(%s", name ? name : "?", ret ? ret : "?"];
+    if (ret) free(ret);
+    if (argc > 2) {
+        [sig appendString:@"|"];
+        for (unsigned int i = 2; i < argc; i++) {
+            char *arg = method_copyArgumentType(m, i);
+            [sig appendFormat:@"%s%s", (i > 2 ? "," : ""), arg ? arg : "?"];
+            if (arg) free(arg);
+        }
+    }
+    [sig appendString:@")"];
+    return sig;
+}
+
+static void MFDumpClassMethodsWithFilter(Class _Nullable cls, NSArray<NSString *> * _Nullable keywords, NSUInteger maxCount) {
+    if (!cls) return;
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    Class cur = cls;
+    while (cur && cur != NSObject.class && items.count < maxCount) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cur, &count);
+        for (unsigned int i = 0; i < count && items.count < maxCount; i++) {
+            const char *rawName = sel_getName(method_getName(methods[i]));
+            if (!rawName || rawName[0] == '.') continue;
+            NSString *selStr = [NSString stringWithUTF8String:rawName];
+            if (!selStr || [seen containsObject:selStr]) continue;
+            if (keywords.count > 0) {
+                BOOL matched = NO;
+                for (NSString *kw in keywords) {
+                    if ([selStr rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        matched = YES;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+            }
+            [seen addObject:selStr];
+            [items addObject:MFMethodSigSummary(methods[i])];
+        }
+        if (methods) free(methods);
+        cur = class_getSuperclass(cur);
+    }
+    if (items.count == 0) return;
+    NSString *clsName = NSStringFromClass(cls);
+    NSUInteger chunk = 10;
+    for (NSUInteger idx = 0; idx < items.count; idx += chunk) {
+        NSUInteger len = MIN(chunk, items.count - idx);
+        NSArray<NSString *> *slice = [items subarrayWithRange:NSMakeRange(idx, len)];
+        MFDiagnosticLog(@"[DUMP %@ %lu-%lu] %@",
+                        clsName,
+                        (unsigned long)(idx + 1),
+                        (unsigned long)(idx + len),
+                        [slice componentsJoinedByString:@"; "]);
+    }
+}
+
+static NSString *MFProbeObjDesc(id _Nullable obj) {
+    if (!obj) return @"nil";
+    return NSStringFromClass(object_getClass(obj)) ?: @"obj";
+}
+
+static BOOL MFWrapProbeMethod(Class cls, SEL sel) {
+    if (!cls || !sel) return NO;
+    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+
+    static NSMutableSet<NSString *> *wrappedSet = nil;
+    if (!wrappedSet) wrappedSet = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@::%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if ([wrappedSet containsObject:key]) return NO;
+
+    unsigned int argc = method_getNumberOfArguments(m);
+    if (argc < 2 || argc > 4) return NO;
+
+    char *retEnc = method_copyReturnType(m);
+    char retC = retEnc ? retEnc[0] : '\0';
+    if (retEnc) free(retEnc);
+    BOOL retOK = (retC == 'v' || retC == '@' || retC == 'B' || retC == 'c' || retC == 'i' || retC == 'I' || retC == 'q' || retC == 'Q');
+    if (!retOK) return NO;
+
+    char a1C = '\0';
+    char a2C = '\0';
+    if (argc >= 3) {
+        char *e1 = method_copyArgumentType(m, 2);
+        a1C = e1 ? e1[0] : '\0';
+        if (e1) free(e1);
+        if (a1C != '@' && !MFIsIntLikeEncoding(a1C)) return NO;
+    }
+    if (argc == 4) {
+        char *e2 = method_copyArgumentType(m, 3);
+        a2C = e2 ? e2[0] : '\0';
+        if (e2) free(e2);
+        if (a1C != '@' || (a2C != '@' && !MFIsIntLikeEncoding(a2C))) return NO;
+    }
+
+    IMP oldIMP = method_getImplementation(m);
+    const char *typeEnc = method_getTypeEncoding(m);
+    NSString *clsName = NSStringFromClass(cls);
+    NSString *selName = NSStringFromSelector(sel);
+    IMP newIMP = NULL;
+
+    if (argc == 2) {
+        if (retC == 'v') {
+            newIMP = imp_implementationWithBlock(^(id selfObj) {
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@", clsName, selName);
+                }
+                ((void (*)(id, SEL))oldIMP)(selfObj, sel);
+            });
+        } else if (retC == '@') {
+            newIMP = imp_implementationWithBlock(^id(id selfObj) {
+                id r = ((id (*)(id, SEL))oldIMP)(selfObj, sel);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ -> %@", clsName, selName, MFProbeObjDesc(r));
+                }
+                return r;
+            });
+        } else if (retC == 'B' || retC == 'c') {
+            newIMP = imp_implementationWithBlock(^BOOL(id selfObj) {
+                BOOL r = ((BOOL (*)(id, SEL))oldIMP)(selfObj, sel);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ -> %d", clsName, selName, r ? 1 : 0);
+                }
+                return r;
+            });
+        } else if (retC == 'i' || retC == 'I') {
+            newIMP = imp_implementationWithBlock(^int(id selfObj) {
+                int r = ((int (*)(id, SEL))oldIMP)(selfObj, sel);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ -> %d", clsName, selName, r);
+                }
+                return r;
+            });
+        } else if (retC == 'q' || retC == 'Q') {
+            newIMP = imp_implementationWithBlock(^long long(id selfObj) {
+                long long r = ((long long (*)(id, SEL))oldIMP)(selfObj, sel);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ -> %lld", clsName, selName, r);
+                }
+                return r;
+            });
+        }
+    } else if (argc == 3 && a1C == '@') {
+        if (retC == 'v') {
+            newIMP = imp_implementationWithBlock(^(id selfObj, id a1) {
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@)", clsName, selName, MFProbeObjDesc(a1));
+                }
+                ((void (*)(id, SEL, id))oldIMP)(selfObj, sel, a1);
+            });
+        } else if (retC == '@') {
+            newIMP = imp_implementationWithBlock(^id(id selfObj, id a1) {
+                id r = ((id (*)(id, SEL, id))oldIMP)(selfObj, sel, a1);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@) -> %@", clsName, selName, MFProbeObjDesc(a1), MFProbeObjDesc(r));
+                }
+                return r;
+            });
+        } else if (retC == 'B' || retC == 'c') {
+            newIMP = imp_implementationWithBlock(^BOOL(id selfObj, id a1) {
+                BOOL r = ((BOOL (*)(id, SEL, id))oldIMP)(selfObj, sel, a1);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@) -> %d", clsName, selName, MFProbeObjDesc(a1), r ? 1 : 0);
+                }
+                return r;
+            });
+        } else if (retC == 'i' || retC == 'I') {
+            newIMP = imp_implementationWithBlock(^int(id selfObj, id a1) {
+                int r = ((int (*)(id, SEL, id))oldIMP)(selfObj, sel, a1);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@) -> %d", clsName, selName, MFProbeObjDesc(a1), r);
+                }
+                return r;
+            });
+        } else if (retC == 'q' || retC == 'Q') {
+            newIMP = imp_implementationWithBlock(^long long(id selfObj, id a1) {
+                long long r = ((long long (*)(id, SEL, id))oldIMP)(selfObj, sel, a1);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@) -> %lld", clsName, selName, MFProbeObjDesc(a1), r);
+                }
+                return r;
+            });
+        }
+    } else if (argc == 3 && MFIsIntLikeEncoding(a1C)) {
+        if (retC == '@') {
+            if (a1C == 'i' || a1C == 'I') {
+                newIMP = imp_implementationWithBlock(^id(id selfObj, int a1) {
+                    id r = ((id (*)(id, SEL, int))oldIMP)(selfObj, sel, a1);
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (i=%d) -> %@", clsName, selName, a1, MFProbeObjDesc(r));
+                    }
+                    return r;
+                });
+            } else {
+                newIMP = imp_implementationWithBlock(^id(id selfObj, long long a1) {
+                    id r = ((id (*)(id, SEL, long long))oldIMP)(selfObj, sel, a1);
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (q=%lld) -> %@", clsName, selName, a1, MFProbeObjDesc(r));
+                    }
+                    return r;
+                });
+            }
+        } else if (retC == 'v') {
+            if (a1C == 'i' || a1C == 'I') {
+                newIMP = imp_implementationWithBlock(^(id selfObj, int a1) {
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (i=%d)", clsName, selName, a1);
+                    }
+                    ((void (*)(id, SEL, int))oldIMP)(selfObj, sel, a1);
+                });
+            } else {
+                newIMP = imp_implementationWithBlock(^(id selfObj, long long a1) {
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (q=%lld)", clsName, selName, a1);
+                    }
+                    ((void (*)(id, SEL, long long))oldIMP)(selfObj, sel, a1);
+                });
+            }
+        }
+    } else if (argc == 4 && a1C == '@' && a2C == '@') {
+        if (retC == 'v') {
+            newIMP = imp_implementationWithBlock(^(id selfObj, id a1, id a2) {
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, a2=%@)", clsName, selName, MFProbeObjDesc(a1), MFProbeObjDesc(a2));
+                }
+                ((void (*)(id, SEL, id, id))oldIMP)(selfObj, sel, a1, a2);
+            });
+        } else if (retC == '@') {
+            newIMP = imp_implementationWithBlock(^id(id selfObj, id a1, id a2) {
+                id r = ((id (*)(id, SEL, id, id))oldIMP)(selfObj, sel, a1, a2);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, a2=%@) -> %@", clsName, selName, MFProbeObjDesc(a1), MFProbeObjDesc(a2), MFProbeObjDesc(r));
+                }
+                return r;
+            });
+        } else if (retC == 'B' || retC == 'c') {
+            newIMP = imp_implementationWithBlock(^BOOL(id selfObj, id a1, id a2) {
+                BOOL r = ((BOOL (*)(id, SEL, id, id))oldIMP)(selfObj, sel, a1, a2);
+                if (gMFProbeLogCount < 60) {
+                    gMFProbeLogCount++;
+                    MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, a2=%@) -> %d", clsName, selName, MFProbeObjDesc(a1), MFProbeObjDesc(a2), r ? 1 : 0);
+                }
+                return r;
+            });
+        }
+    } else if (argc == 4 && a1C == '@' && MFIsIntLikeEncoding(a2C)) {
+        if (retC == 'v') {
+            if (a2C == 'i' || a2C == 'I') {
+                newIMP = imp_implementationWithBlock(^(id selfObj, id a1, int a2) {
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, i=%d)", clsName, selName, MFProbeObjDesc(a1), a2);
+                    }
+                    ((void (*)(id, SEL, id, int))oldIMP)(selfObj, sel, a1, a2);
+                });
+            } else {
+                newIMP = imp_implementationWithBlock(^(id selfObj, id a1, long long a2) {
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, q=%lld)", clsName, selName, MFProbeObjDesc(a1), a2);
+                    }
+                    ((void (*)(id, SEL, id, long long))oldIMP)(selfObj, sel, a1, a2);
+                });
+            }
+        } else if (retC == 'B' || retC == 'c') {
+            if (a2C == 'i' || a2C == 'I') {
+                newIMP = imp_implementationWithBlock(^BOOL(id selfObj, id a1, int a2) {
+                    BOOL r = ((BOOL (*)(id, SEL, id, int))oldIMP)(selfObj, sel, a1, a2);
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, i=%d) -> %d", clsName, selName, MFProbeObjDesc(a1), a2, r ? 1 : 0);
+                    }
+                    return r;
+                });
+            } else {
+                newIMP = imp_implementationWithBlock(^BOOL(id selfObj, id a1, long long a2) {
+                    BOOL r = ((BOOL (*)(id, SEL, id, long long))oldIMP)(selfObj, sel, a1, a2);
+                    if (gMFProbeLogCount < 60) {
+                        gMFProbeLogCount++;
+                        MFDiagnosticLog(@"[PROBE] %@ -%@ (a1=%@, q=%lld) -> %d", clsName, selName, MFProbeObjDesc(a1), a2, r ? 1 : 0);
+                    }
+                    return r;
+                });
+            }
+        }
+    }
+
+    if (!newIMP) return NO;
+    class_replaceMethod(cls, sel, newIMP, typeEnc);
+    [wrappedSet addObject:key];
+    return YES;
+}
+
+static int MFProbeMethodsMatchingKeywords(Class _Nullable cls, NSArray<NSString *> *keywords, int maxHooks) {
+    if (!cls || maxHooks <= 0) return 0;
+    int hooked = 0;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    for (unsigned int i = 0; i < count && hooked < maxHooks; i++) {
+        SEL sel = method_getName(methods[i]);
+        const char *rawName = sel_getName(sel);
+        if (!rawName || rawName[0] == '.') continue;
+        NSString *selStr = [NSString stringWithUTF8String:rawName];
+        if (!selStr) continue;
+        BOOL matched = NO;
+        for (NSString *kw in keywords) {
+            if ([selStr rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                matched = YES;
+                break;
+            }
+        }
+        if (matched && MFWrapProbeMethod(cls, sel)) {
+            hooked++;
+        }
+    }
+    if (methods) free(methods);
+    return hooked;
+}
+
+static void MFRunStaticVideoDownloadDumpOnce(void) {
+    static BOOL dumped = NO;
+    if (dumped) return;
+    dumped = YES;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id facade = MFGetWCFacadeService();
+        if (facade) {
+            SEL cdnSel = NSSelectorFromString(@"videoDownloadCdnMgrForCategory:");
+            @try {
+                NSMethodSignature *sig = [facade methodSignatureForSelector:cdnSel];
+                if (sig && sig.numberOfArguments == 3 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+                    const char *a1 = [sig getArgumentTypeAtIndex:2];
+                    id mgr = nil;
+                    if (a1 && (a1[0] == 'i' || a1[0] == 'I')) {
+                        mgr = ((id (*)(id, SEL, int))objc_msgSend)(facade, cdnSel, 0);
+                    } else {
+                        mgr = ((id (*)(id, SEL, long long))objc_msgSend)(facade, cdnSel, 0);
+                    }
+                    MFDiagnosticLog(@"[DUMP] videoDownloadCdnMgrForCategory:0 -> %@", MFProbeObjDesc(mgr));
+                    if (mgr) {
+                        MFDumpClassMethodsWithFilter(object_getClass(mgr), @[@"download", @"start", @"begin", @"add", @"video", @"sight"], 30);
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+        }
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCPlayerDownloader"), nil, 40);
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCMediaDownloader"), nil, 40);
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCMomentsPlayerSourceDownloadContext"), nil, 35);
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCPlayerDownloadInfo"), nil, 30);
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCDownloadArgsWrap"), nil, 30);
+            MFDumpClassMethodsWithFilter(NSClassFromString(@"WCContentItemViewTemplateNewSight"),
+                                         @[@"play", @"click", @"sight", @"video", @"download"], 30);
+
+            int count = objc_getClassList(NULL, 0);
+            if (count > 0) {
+                Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+                if (classes) {
+                    objc_getClassList(classes, count);
+                    NSMutableArray<NSString *> *foundNames = [NSMutableArray array];
+                    NSMutableArray<Class> *dumpTargets = [NSMutableArray array];
+                    for (int i = 0; i < count && foundNames.count < 25; i++) {
+                        const char *cname = class_getName(classes[i]);
+                        if (!cname) continue;
+                        BOOL hit = (strstr(cname, "VideoDownload") != NULL) ||
+                                   (strstr(cname, "SightDownload") != NULL) ||
+                                   (strstr(cname, "Cdn") != NULL && (strstr(cname, "Sns") != NULL || strstr(cname, "Sight") != NULL)) ||
+                                   (strstr(cname, "WCMoments") != NULL && (strstr(cname, "Player") != NULL || strstr(cname, "Download") != NULL));
+                        if (hit) {
+                            NSString *s = [NSString stringWithUTF8String:cname];
+                            if (s) [foundNames addObject:s];
+                            if (dumpTargets.count < 4 &&
+                                (strstr(cname, "VideoDownload") != NULL || strstr(cname, "SightDownload") != NULL)) {
+                                [dumpTargets addObject:classes[i]];
+                            }
+                        }
+                    }
+                    free(classes);
+                    if (foundNames.count > 0) {
+                        MFDiagnosticLog(@"[DUMP] VideoDownload/Player classes: %@", [foundNames componentsJoinedByString:@", "]);
+                    }
+                    for (Class targetCls in dumpTargets) {
+                        MFDumpClassMethodsWithFilter(targetCls, @[@"download", @"start", @"begin", @"add", @"video", @"sight"], 20);
+                    }
+                }
+            }
+        });
+    });
+}
+
+static void MFInstallVideoDownloadProbe(void) {
+    int probeHooks = 0;
+
+    Class facadeCls = NSClassFromString(@"WCFacade");
+    if (facadeCls && MFWrapProbeMethod(facadeCls, NSSelectorFromString(@"videoDownloadCdnMgrForCategory:"))) {
+        probeHooks++;
+    }
+
+    NSArray<NSString *> *dlKeywords = @[@"start", @"begin", @"download", @"add"];
+    for (NSString *clsName in @[@"WCPlayerDownloader", @"WCMediaDownloader", @"WCMomentsPlayerSourceDownloadContext"]) {
+        probeHooks += MFProbeMethodsMatchingKeywords(NSClassFromString(clsName), dlKeywords, 12);
+    }
+
+    probeHooks += MFProbeMethodsMatchingKeywords(NSClassFromString(@"WCContentItemViewTemplateNewSight"),
+                                                 @[@"click", @"play", @"download"], 10);
+
+    int count = objc_getClassList(NULL, 0);
+    if (count > 0) {
+        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+        if (classes) {
+            objc_getClassList(classes, count);
+            int extraClasses = 0;
+            for (int i = 0; i < count && extraClasses < 4; i++) {
+                const char *cname = class_getName(classes[i]);
+                if (!cname) continue;
+                if (strstr(cname, "VideoDownload") != NULL || strstr(cname, "SightDownload") != NULL) {
+                    probeHooks += MFProbeMethodsMatchingKeywords(classes[i], dlKeywords, 10);
+                    extraClasses++;
+                }
+            }
+            free(classes);
+        }
+    }
+
+    MFDiagnosticLog(@"VideoDownload probe installed (%d hooks)", probeHooks);
 }
 
 #pragma mark - Install Entry Point
@@ -1426,5 +1886,6 @@ void MFInstallMomentsForwardHooks(void) {
                         installedCount,
                         WCFZ_TARGET_WECHAT,
                         operateCls ? @"YES" : @"NO");
+        MFInstallVideoDownloadProbe();
     }
 }
