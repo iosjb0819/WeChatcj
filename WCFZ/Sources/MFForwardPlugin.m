@@ -3093,8 +3093,34 @@ static id _Nullable MFInvokeItemAtIndexSelector(id target, NSString *selName, NS
     return nil;
 }
 
+static BOOL MFInvokeOneIntRefreshSelector(id target, NSString *selName, NSInteger argVal) {
+    if (!target || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3) return NO;
+        const char *a = [sig getArgumentTypeAtIndex:2];
+        if (!a) return NO;
+        char t = a[0];
+        if (t == 'B') {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel, argVal != 0);
+            return YES;
+        } else if (t == 'c' || t == 'C') {
+            ((void (*)(id, SEL, signed char))objc_msgSend)(target, sel, (signed char)(argVal != 0));
+            return YES;
+        } else if (t == 'i' || t == 'I') {
+            ((void (*)(id, SEL, int))objc_msgSend)(target, sel, (int)argVal);
+            return YES;
+        } else if (t == 'q' || t == 'Q' || t == 'l' || t == 'L') {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(target, sel, argVal);
+            return YES;
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
 static id _Nullable MFGetWCTimeLineMgr(id _Nullable facade) {
-    id mgr = MFGetMMService(@"WCTimeLineMgr");
+    id mgr = MFGetMMService(@"WCTimelineMgr") ?: MFGetMMService(@"WCTimeLineMgr");
     if (mgr) return mgr;
     if (facade) {
         for (NSString *selName in @[@"timelineMgr", @"getTimelineMgr", @"m_timelineMgr", @"m_oTimelineMgr"]) {
@@ -3123,21 +3149,32 @@ static id _Nullable MFGetWCTimeLineMgr(id _Nullable facade) {
     return nil;
 }
 
-static NSString *MFCollectTimelineSelectorsForClass(Class _Nullable cls) {
+static NSString *MFCollectTimelineSelectorsForClass(Class _Nullable cls, BOOL allMethods) {
     if (!cls) return @"(nil)";
     NSMutableArray<NSString *> *hits = [NSMutableArray array];
     Class cur = cls;
-    while (cur && cur != NSObject.class && hits.count < 28) {
+    NSUInteger maxHits = allMethods ? 60 : 36;
+    while (cur && cur != NSObject.class && hits.count < maxHits) {
         unsigned int count = 0;
         Method *methods = class_copyMethodList(cur, &count);
-        for (unsigned int i = 0; i < count && hits.count < 28; i++) {
+        for (unsigned int i = 0; i < count && hits.count < maxHits; i++) {
             const char *name = sel_getName(method_getName(methods[i]));
             if (!name) continue;
-            if (strstr(name, "Timeline") || strstr(name, "DataItem") || strstr(name, "DataHead") ||
-                strstr(name, "dataHead") || strstr(name, "Changed") || strstr(name, "timeline")) {
-                NSString *s = [NSString stringWithUTF8String:name];
-                if (s && ![hits containsObject:s]) [hits addObject:s];
+            if (!allMethods) {
+                if (strstr(name, "LLComment") || strstr(name, "LLDelete") || strstr(name, "Height") ||
+                    strstr(name, "Layout") || strstr(name, "layout") || strstr(name, "log") ||
+                    strstr(name, "Cache") || strstr(name, "Detail")) {
+                    continue;
+                }
+                if (!(strstr(name, "update") || strstr(name, "Update") || strstr(name, "Head") ||
+                      strstr(name, "Count") || strstr(name, "Index") || strstr(name, "Data") ||
+                      strstr(name, "Timeline") || strstr(name, "timeline") || strstr(name, "Changed"))) {
+                    continue;
+                }
             }
+            unsigned int argc = method_getNumberOfArguments(methods[i]);
+            NSString *s = [NSString stringWithFormat:@"%s(%u)", name, argc > 2 ? argc - 2 : 0];
+            if (s && ![hits containsObject:s]) [hits addObject:s];
         }
         if (methods) free(methods);
         cur = class_getSuperclass(cur);
@@ -3145,15 +3182,33 @@ static NSString *MFCollectTimelineSelectorsForClass(Class _Nullable cls) {
     return hits.count > 0 ? [hits componentsJoinedByString:@", "] : @"(none)";
 }
 
+static NSString *MFCollectObjectIvarsForClass(Class _Nullable cls) {
+    if (!cls) return @"(nil)";
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    for (unsigned int i = 0; i < count && hits.count < 30; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (name && enc && enc[0] == '@') {
+            [hits addObject:[NSString stringWithUTF8String:name]];
+        }
+    }
+    if (ivars) free(ivars);
+    return hits.count > 0 ? [hits componentsJoinedByString:@", "] : @"(none)";
+}
+
 static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) {
     static BOOL logged = NO;
     if (logged) return;
     logged = YES;
+    Class tlCls = tlMgr ? object_getClass(tlMgr) : (NSClassFromString(@"WCTimelineMgr") ?: NSClassFromString(@"WCTimeLineMgr"));
     MFDiagnosticLog(@"AutoForward discovery: facade=%@ tlMgr=%@",
                     facade ? NSStringFromClass(object_getClass(facade)) : @"nil",
-                    tlMgr ? NSStringFromClass(object_getClass(tlMgr)) : @"nil");
-    MFDiagnosticLog(@"WCFacade timeline selectors: %@", MFCollectTimelineSelectorsForClass(NSClassFromString(@"WCFacade")));
-    MFDiagnosticLog(@"WCTimeLineMgr timeline selectors: %@", MFCollectTimelineSelectorsForClass(NSClassFromString(@"WCTimeLineMgr")));
+                    tlCls ? NSStringFromClass(tlCls) : @"nil");
+    MFDiagnosticLog(@"WCTimelineMgr ivars: %@", MFCollectObjectIvarsForClass(tlCls));
+    MFDiagnosticLog(@"WCTimelineMgr selectors: %@", MFCollectTimelineSelectorsForClass(tlCls, YES));
+    MFDiagnosticLog(@"WCFacade core timeline selectors: %@", MFCollectTimelineSelectorsForClass(NSClassFromString(@"WCFacade"), NO));
 }
 
 @interface MFAutoForwardScheduler : NSObject
@@ -3277,14 +3332,43 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
         @"getTimelineHead",
         @"refreshTimelineHead"
     ];
-    for (id target in (tlMgr && facade ? @[tlMgr, facade] : (tlMgr ? @[tlMgr] : (facade ? @[facade] : @[])))) {
+    NSArray *targets = (tlMgr && facade ? @[tlMgr, facade] : (tlMgr ? @[tlMgr] : (facade ? @[facade] : @[])));
+    static BOOL loggedRefreshHit = NO;
+    for (id target in targets) {
         for (NSString *sel in refreshSels) {
             if (MFInvokeNoArgRefreshSelector(target, sel)) {
                 refreshed = YES;
+                if (!loggedRefreshHit) {
+                    loggedRefreshHit = YES;
+                    MFDiagnosticLog(@"AutoForward refresh hit %@ on %@", sel, NSStringFromClass(object_getClass(target)));
+                }
                 break;
             }
         }
         if (refreshed) break;
+    }
+    if (!refreshed) {
+        NSArray<NSString *> *oneArgRefreshSels = @[
+            @"updateDataHead:",
+            @"updateTimelineHead:",
+            @"updateDataHeadWithScene:",
+            @"updateTimelineHeadWithScene:",
+            @"tryUpdateDataHead:",
+            @"beginUpdateDataHead:"
+        ];
+        for (id target in targets) {
+            for (NSString *sel in oneArgRefreshSels) {
+                if (MFInvokeOneIntRefreshSelector(target, sel, 0)) {
+                    refreshed = YES;
+                    if (!loggedRefreshHit) {
+                        loggedRefreshHit = YES;
+                        MFDiagnosticLog(@"AutoForward refresh(1-arg) hit %@ on %@", sel, NSStringFromClass(object_getClass(target)));
+                    }
+                    break;
+                }
+            }
+            if (refreshed) break;
+        }
     }
     if (!refreshed) {
         MFLogTimelineDiscoveryOnce(facade, tlMgr);
@@ -3298,53 +3382,84 @@ static void MFLogTimelineDiscoveryOnce(id _Nullable facade, id _Nullable tlMgr) 
 
 - (BOOL)scanItemsFromSource:(id _Nullable)source {
     if (!source) return NO;
+    static BOOL loggedScanHit = NO;
     NSInteger count = -1;
-    for (NSString *cSel in @[@"getTimelineDataItemCount", @"getCountOfDataItem", @"countOfDataItem"]) {
+    for (NSString *cSel in @[@"getTimelineDataItemCount", @"getTimelineDataCount", @"getCountOfDataItem", @"getDataCount", @"countOfDataItem", @"dataCount"]) {
         count = MFInvokeCountSelector(source, cSel);
         if (count >= 0) break;
     }
     if (count > 0) {
         NSUInteger limit = (NSUInteger)MIN(count, 40);
+        NSUInteger inspected = 0;
         for (NSUInteger i = 0; i < limit; i++) {
             id item = MFInvokeItemAtIndexSelector(source, @"getTimelineDataItemOfIndex:", i);
+            if (!item) item = MFInvokeItemAtIndexSelector(source, @"getTimelineDataItemAtIndex:", i);
             if (!item) item = MFInvokeItemAtIndexSelector(source, @"getDataItemOfIndex:", i);
-            if (item) [self inspectDataItem:item];
+            if (!item) item = MFInvokeItemAtIndexSelector(source, @"getDataItemAtIndex:", i);
+            if (item) {
+                inspected++;
+                [self inspectDataItem:item];
+            }
         }
-        return YES;
-    }
-
-    for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems", @"getAllDataItem", @"m_arrData", @"dataList"]) {
-        id res = MFSafeValue(source, arrSel);
-        if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
-            NSArray *items = (NSArray *)res;
-            NSUInteger limit = MIN(items.count, (NSUInteger)40);
-            for (NSUInteger i = 0; i < limit; i++) {
-                [self inspectDataItem:items[i]];
+        if (inspected > 0) {
+            if (!loggedScanHit) {
+                loggedScanHit = YES;
+                MFDiagnosticLog(@"AutoForward scanned %lu item(s) via count/index on %@",
+                                (unsigned long)inspected, NSStringFromClass(object_getClass(source)));
             }
             return YES;
         }
     }
 
-    Class cls = object_getClass(source);
-    for (NSString *ivarName in @[@"m_arrData", @"_m_arrData", @"m_dataList", @"_dataList"]) {
-        Ivar iv = class_getInstanceVariable(cls, ivarName.UTF8String);
-        if (!iv) continue;
-        const char *enc = ivar_getTypeEncoding(iv);
-        if (enc && enc[0] == '@') {
-            @try {
-                id res = object_getIvar(source, iv);
-                if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
-                    NSArray *items = (NSArray *)res;
-                    NSUInteger limit = MIN(items.count, (NSUInteger)40);
-                    for (NSUInteger i = 0; i < limit; i++) {
-                        [self inspectDataItem:items[i]];
-                    }
-                    return YES;
+    for (NSString *arrSel in @[@"timelineDataItems", @"getAllTimelineDataItems", @"getAllDataItem", @"m_arrData", @"dataList", @"dataItems"]) {
+        id res = MFSafeValue(source, arrSel);
+        if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
+            NSArray *items = (NSArray *)res;
+            if (MFIsWCDataItem(items.firstObject)) {
+                NSUInteger limit = MIN(items.count, (NSUInteger)40);
+                for (NSUInteger i = 0; i < limit; i++) {
+                    [self inspectDataItem:items[i]];
                 }
-            } @catch (__unused NSException *e) {}
+                if (!loggedScanHit) {
+                    loggedScanHit = YES;
+                    MFDiagnosticLog(@"AutoForward scanned %lu item(s) via %@ on %@",
+                                    (unsigned long)limit, arrSel, NSStringFromClass(object_getClass(source)));
+                }
+                return YES;
+            }
         }
     }
-    return NO;
+
+    Class cls = object_getClass(source);
+    unsigned int ivCount = 0;
+    Ivar *ivars = class_copyIvarList(cls, &ivCount);
+    BOOL foundByIvar = NO;
+    for (unsigned int i = 0; i < ivCount && !foundByIvar; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!name || !enc || enc[0] != '@') continue;
+        if (strstr(name, "delegate") || strstr(name, "Delegate") || strstr(name, "weak") || strstr(name, "Weak")) continue;
+        @try {
+            id res = object_getIvar(source, ivars[i]);
+            if ([res isKindOfClass:NSArray.class] && [(NSArray *)res count] > 0) {
+                NSArray *items = (NSArray *)res;
+                if (MFIsWCDataItem(items.firstObject)) {
+                    NSUInteger limit = MIN(items.count, (NSUInteger)40);
+                    for (NSUInteger j = 0; j < limit; j++) {
+                        [self inspectDataItem:items[j]];
+                    }
+                    if (!loggedScanHit) {
+                        loggedScanHit = YES;
+                        MFDiagnosticLog(@"AutoForward scanned %lu item(s) via ivar %s on %@",
+                                        (unsigned long)limit, name, NSStringFromClass(cls));
+                    }
+                    foundByIvar = YES;
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if (ivars) free(ivars);
+    return foundByIvar;
 }
 
 - (void)scanCachedTimelineItems {
@@ -3571,13 +3686,16 @@ void MFInstallMomentsForwardHooks(void) {
         }
     }
 
-    for (NSString *mgrName in @[@"WCTimeLineMgr", @"WCFacade", @"WCTimeLineViewController"]) {
+    NSMutableArray<NSString *> *hookNames = [NSMutableArray array];
+    for (NSString *mgrName in @[@"WCTimelineMgr", @"WCTimeLineMgr", @"WCFacade", @"WCTimeLineViewController"]) {
         Class cls = NSClassFromString(mgrName);
         if (MFSwizzleTimelineDataChanged(cls, @"onDataChangedWithAdded:andChanged:andDeleted:")) {
             installedCount++;
+            [hookNames addObject:[NSString stringWithFormat:@"%@.onDataChanged", mgrName]];
         }
         if (MFSwizzleTimelineDataChanged(cls, @"onTimelineDataChangedWithAdded:andChanged:andDeleted:")) {
             installedCount++;
+            [hookNames addObject:[NSString stringWithFormat:@"%@.onTimelineDataChanged", mgrName]];
         }
     }
 
@@ -3594,10 +3712,11 @@ void MFInstallMomentsForwardHooks(void) {
     if (installedCount > 0) {
         gMFHooksInstalled = YES;
         gMFInstalledHookCount = installedCount;
-        MFDiagnosticLog(@"WCFZ %s MomentsForward installed %d hook(s) for WeChat %s (operateCls=%@)",
+        MFDiagnosticLog(@"WCFZ %s MomentsForward installed %d hook(s) for WeChat %s (operateCls=%@ tlHooks=%@)",
                         WCFZ_VERSION_C,
                         installedCount,
                         WCFZ_TARGET_WECHAT,
-                        operateCls ? @"YES" : @"NO");
+                        operateCls ? @"YES" : @"NO",
+                        [hookNames componentsJoinedByString:@","]);
     }
 }
