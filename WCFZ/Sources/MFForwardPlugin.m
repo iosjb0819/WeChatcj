@@ -1607,11 +1607,9 @@ static NSString *MFBuildForwardConfirmMessage(MFForwardPayload * _Nullable paylo
     }
 
     if (captionPreview.length > 0) {
-        return [NSString stringWithFormat:@"内容：%@\n文案：%@\n\n点“发表”将直接静默发布，点“编辑”可先修改文案或可见范围。",
-                kindDesc, captionPreview];
+        return [NSString stringWithFormat:@"%@\n%@", kindDesc, captionPreview];
     }
-    return [NSString stringWithFormat:@"内容：%@\n\n点“发表”将直接静默发布，点“编辑”可先修改文案或可见范围。",
-            kindDesc];
+    return kindDesc;
 }
 
 static void MFShowForwardModeAlert(id _Nullable dataItem) {
@@ -1632,18 +1630,22 @@ static void MFShowForwardModeAlert(id _Nullable dataItem) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"转发朋友圈"
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    UIAlertAction *editAction = [UIAlertAction actionWithTitle:@"编辑"
-                                                         style:UIAlertActionStyleDefault
-                                                       handler:^(__unused UIAlertAction *action) {
-        MFStartForwardFlowForDataItem(target, NO);
-    }];
     UIAlertAction *publishAction = [UIAlertAction actionWithTitle:@"发表"
                                                             style:UIAlertActionStyleDefault
                                                           handler:^(__unused UIAlertAction *action) {
         MFStartForwardFlowForDataItem(target, YES);
     }];
-    [alert addAction:editAction];
+    UIAlertAction *editAction = [UIAlertAction actionWithTitle:@"编辑"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *action) {
+        MFStartForwardFlowForDataItem(target, NO);
+    }];
+    UIAlertAction *cancelAction = [UIAlertAction actionWithTitle:@"取消"
+                                                           style:UIAlertActionStyleCancel
+                                                         handler:nil];
     [alert addAction:publishAction];
+    [alert addAction:editAction];
+    [alert addAction:cancelAction];
     alert.preferredAction = publishAction;
 
     [presenter presentViewController:alert animated:YES completion:^{
