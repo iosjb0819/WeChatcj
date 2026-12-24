@@ -1577,7 +1577,7 @@ static NSString *MFBuildForwardConfirmMessage(MFForwardPayload * _Nullable paylo
             case MFContentKindVideo:
                 kindDesc = @"1 段视频";
                 break;
-            case MFContentKindTextOnly:
+            case MFContentKindText:
                 kindDesc = @"纯文字";
                 break;
             case MFContentKindWebLink:
