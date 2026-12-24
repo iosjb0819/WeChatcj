@@ -169,6 +169,58 @@ static void MFShowBriefNotice(NSString *message) {
     });
 }
 
+static void MFShowFloatingToast(NSString *message) {
+    if (message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = MFKeyWindow();
+        if (!win) return;
+        UILabel *label = [[UILabel alloc] init];
+        label.text = message;
+        label.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        label.textColor = UIColor.whiteColor;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.numberOfLines = 1;
+        [label sizeToFit];
+
+        CGFloat padX = 18.0;
+        CGFloat padY = 10.0;
+        CGFloat w = MIN(win.bounds.size.width - 48.0, label.bounds.size.width + padX * 2.0);
+        CGFloat h = label.bounds.size.height + padY * 2.0;
+        CGFloat topInset = win.safeAreaInsets.top > 0 ? win.safeAreaInsets.top : 44.0;
+
+        UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) * 0.5, topInset + 12.0, w, h)];
+        pill.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.88];
+        pill.layer.cornerRadius = h * 0.5;
+        pill.clipsToBounds = YES;
+        pill.userInteractionEnabled = NO;
+        pill.alpha = 0.0;
+        label.frame = CGRectInset(pill.bounds, padX * 0.5, 0.0);
+        [pill addSubview:label];
+        [win addSubview:pill];
+
+        [UIView animateWithDuration:0.18 animations:^{
+            pill.alpha = 1.0;
+        } completion:^(__unused BOOL finished) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [UIView animateWithDuration:0.25 animations:^{
+                    pill.alpha = 0.0;
+                } completion:^(__unused BOOL done) {
+                    [pill removeFromSuperview];
+                }];
+            });
+        }];
+    });
+}
+
+@interface MFAlertBackdropDismissHelper : NSObject
+@property (nonatomic, weak) UIAlertController *alert;
+@end
+@implementation MFAlertBackdropDismissHelper
+- (void)handleBackdropTap:(__unused UITapGestureRecognizer *)gr {
+    [self.alert dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 NSString *MFCurrentHookStatusSummary(void) {
     if (!MFIsForwardEnabled()) {
         return @"已关闭";
@@ -693,6 +745,118 @@ static void MFPresentNativeCompose(UIViewController *composeVC) {
     }];
 }
 
+static NSMutableArray<UIViewController *> *gMFActiveHiddenPublishHosts = nil;
+
+static UIButton * _Nullable MFFindPublishButtonInView(UIView * _Nullable root) {
+    if (!root) return nil;
+    if ([root isKindOfClass:UIButton.class]) return (UIButton *)root;
+    for (UIView *sub in root.subviews) {
+        UIButton *b = MFFindPublishButtonInView(sub);
+        if (b) return b;
+    }
+    return nil;
+}
+
+static void MFExecuteDirectPublish(UIViewController *composeVC) {
+    if (!composeVC) {
+        gMFPresentingCompose = NO;
+        MFShowFloatingToast(@"发表失败，未获取到内容");
+        return;
+    }
+    UIWindow *win = MFKeyWindow();
+    if (!win) {
+        MFPresentNativeCompose(composeVC);
+        return;
+    }
+
+    UIViewController *hostNav = composeVC;
+    if (![composeVC isKindOfClass:UINavigationController.class]) {
+        Class mmNavCls = NSClassFromString(@"MMUINavigationController");
+        if (mmNavCls && [mmNavCls isSubclassOfClass:UINavigationController.class]) {
+            hostNav = [[mmNavCls alloc] initWithRootViewController:composeVC];
+        } else {
+            hostNav = [[UINavigationController alloc] initWithRootViewController:composeVC];
+        }
+    }
+
+    if (!gMFActiveHiddenPublishHosts) {
+        gMFActiveHiddenPublishHosts = [NSMutableArray array];
+    }
+    [gMFActiveHiddenPublishHosts addObject:hostNav];
+
+    hostNav.view.frame = win.bounds;
+    hostNav.view.alpha = 0.0;
+    hostNav.view.userInteractionEnabled = NO;
+    [win addSubview:hostNav.view];
+    [hostNav beginAppearanceTransition:YES animated:NO];
+    [hostNav endAppearanceTransition];
+    [composeVC loadViewIfNeeded];
+    [composeVC.view setNeedsLayout];
+    [composeVC.view layoutIfNeeded];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL fired = NO;
+        UIBarButtonItem *rItem = composeVC.navigationItem.rightBarButtonItem;
+        if (rItem.customView) {
+            UIButton *btn = MFFindPublishButtonInView(rItem.customView);
+            if (btn) {
+                BOOL wasEnabled = btn.enabled;
+                if (!btn.enabled) btn.enabled = YES;
+                @try {
+                    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    fired = YES;
+                    MFDiagnosticLog(@"DirectPublish fired customView button(%@) wasEnabled=%d", btn.currentTitle ?: @"", wasEnabled ? 1 : 0);
+                } @catch (__unused NSException *e) {}
+            }
+        }
+        if (!fired && rItem.target && rItem.action) {
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(rItem.target, rItem.action, rItem);
+                fired = YES;
+                MFDiagnosticLog(@"DirectPublish fired rightBarItem %@:%@",
+                                NSStringFromClass(object_getClass(rItem.target)),
+                                NSStringFromSelector(rItem.action));
+            } @catch (__unused NSException *e) {}
+        }
+        if (!fired) {
+            NSArray<NSString *> *publishSels = @[@"OnDone", @"onDone", @"OnDone:", @"onDone:", @"doneCommit", @"onCommit:", @"onSend:", @"onPublish:"];
+            for (NSString *selName in publishSels) {
+                SEL sel = NSSelectorFromString(selName);
+                if (!MFIsConcreteInstanceMethod(composeVC.class, sel)) continue;
+                Method m = class_getInstanceMethod(composeVC.class, sel);
+                unsigned int argc = m ? method_getNumberOfArguments(m) : 0;
+                @try {
+                    if (argc == 2) {
+                        ((void (*)(id, SEL))objc_msgSend)(composeVC, sel);
+                        fired = YES;
+                    } else if (argc == 3) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(composeVC, sel, rItem);
+                        fired = YES;
+                    }
+                    if (fired) {
+                        MFDiagnosticLog(@"DirectPublish fired selector %@ on %@", selName, NSStringFromClass(composeVC.class));
+                        break;
+                    }
+                } @catch (__unused NSException *e) {}
+            }
+        }
+
+        if (fired) {
+            gMFPresentingCompose = NO;
+            MFShowFloatingToast(@"已静默发表到朋友圈");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [hostNav.view removeFromSuperview];
+                [gMFActiveHiddenPublishHosts removeObject:hostNav];
+            });
+        } else {
+            MFDiagnosticLog(@"DirectPublish fallback: no publish action found on %@, opening compose VC", NSStringFromClass(composeVC.class));
+            [hostNav.view removeFromSuperview];
+            [gMFActiveHiddenPublishHosts removeObject:hostNav];
+            MFPresentNativeCompose(composeVC);
+        }
+    });
+}
+
 #pragma mark - On-Demand Native WeChat Download (Only When User Taps Forward)
 
 static id _Nullable MFGetMMService(NSString *className) {
@@ -1162,7 +1326,7 @@ static BOOL MFNeedsOnDemandDownload(MFForwardPayload *payload) {
     return NO;
 }
 
-BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
+static BOOL MFStartForwardFlowForDataItem(id _Nullable dataItem, BOOL directPublish) {
     if (!MFIsForwardEnabled() || gMFPresentingCompose) return NO;
     id target = dataItem ?: gMFCurrentDataItem;
     MFForwardPayload *payload = MFExtractPayload(target);
@@ -1175,26 +1339,31 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
     }
 
     gMFPresentingCompose = YES;
-    MFDiagnosticLog(@"Forwarding kind=%@ rawType=%ld media=%lu",
+    MFDiagnosticLog(@"Forwarding kind=%@ rawType=%ld media=%lu directPublish=%d",
                     payload.kindDisplayName,
                     (long)payload.rawContentType,
-                    (unsigned long)payload.mediaAssets.count);
+                    (unsigned long)payload.mediaAssets.count,
+                    directPublish ? 1 : 0);
 
     BOOL needWait = MFNeedsOnDemandDownload(payload);
     MFDownloadCancelToken *cancelToken = [[MFDownloadCancelToken alloc] init];
     __block UIAlertController *loadingAlert = nil;
     if (needWait) {
-        UIViewController *top = gMFCurrentMomentsVC ?: MFTopViewController(nil);
-        if (top && !top.presentedViewController) {
-            loadingAlert = [UIAlertController alertControllerWithTitle:nil
-                                                               message:@"正在获取素材…"
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-            [loadingAlert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                                             style:UIAlertActionStyleCancel
-                                                           handler:^(__unused UIAlertAction *action) {
-                cancelToken.cancelled = YES;
-            }]];
-            [top presentViewController:loadingAlert animated:NO completion:nil];
+        if (directPublish) {
+            MFShowFloatingToast(@"正在后台准备素材并发表…");
+        } else {
+            UIViewController *top = gMFCurrentMomentsVC ?: MFTopViewController(nil);
+            if (top && !top.presentedViewController) {
+                loadingAlert = [UIAlertController alertControllerWithTitle:nil
+                                                                   message:@"正在获取素材…"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+                [loadingAlert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                                 style:UIAlertActionStyleCancel
+                                                               handler:^(__unused UIAlertAction *action) {
+                    cancelToken.cancelled = YES;
+                }]];
+                [top presentViewController:loadingAlert animated:NO completion:nil];
+            }
         }
     }
 
@@ -1352,13 +1521,21 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
                 BOOL hasMedia = (preparedImages.count > 0 || preparedVideoPath.length > 0);
                 if (expectsMedia && !hasMedia) {
                     gMFPresentingCompose = NO;
-                    MFShowBriefNotice(@"素材尚未加载，请先点开图片或视频后再转发");
+                    if (directPublish) {
+                        MFShowFloatingToast(@"素材尚未加载，请先点开后再发表");
+                    } else {
+                        MFShowBriefNotice(@"素材尚未加载，请先点开图片或视频后再转发");
+                    }
                     return;
                 }
                 UIViewController *composeVC = MFCreateNativeCommitVC(payload,
                                                                      preparedImages.count > 0 ? preparedImages : nil,
                                                                      preparedVideoPath);
-                MFPresentNativeCompose(composeVC);
+                if (directPublish) {
+                    MFExecuteDirectPublish(composeVC);
+                } else {
+                    MFPresentNativeCompose(composeVC);
+                }
             };
             if (loadingAlert && loadingAlert.presentingViewController) {
                 [loadingAlert dismissViewControllerAnimated:NO completion:finish];
@@ -1369,6 +1546,52 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
     });
 
     return YES;
+}
+
+BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
+    return MFStartForwardFlowForDataItem(dataItem, NO);
+}
+
+static void MFShowForwardModeAlert(id _Nullable dataItem) {
+    if (!MFIsForwardEnabled() || gMFPresentingCompose) return;
+    id target = dataItem ?: gMFCurrentDataItem;
+    UIViewController *presenter = gMFCurrentMomentsVC;
+    if (!presenter || !presenter.view.window || presenter.presentedViewController) {
+        presenter = MFTopViewController(nil);
+    }
+    if (!presenter) {
+        MFStartForwardFlowForDataItem(target, NO);
+        return;
+    }
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"转发朋友圈"
+                                                                   message:@"可直接静默发表，或进入编辑页修改"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction *editAction = [UIAlertAction actionWithTitle:@"编辑"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *action) {
+        MFStartForwardFlowForDataItem(target, NO);
+    }];
+    UIAlertAction *publishAction = [UIAlertAction actionWithTitle:@"发表"
+                                                            style:UIAlertActionStyleDefault
+                                                          handler:^(__unused UIAlertAction *action) {
+        MFStartForwardFlowForDataItem(target, YES);
+    }];
+    [alert addAction:editAction];
+    [alert addAction:publishAction];
+    alert.preferredAction = publishAction;
+
+    [presenter presentViewController:alert animated:YES completion:^{
+        UIView *backdrop = alert.view.superview.subviews.firstObject;
+        if (backdrop) {
+            backdrop.userInteractionEnabled = YES;
+            MFAlertBackdropDismissHelper *helper = [[MFAlertBackdropDismissHelper alloc] init];
+            helper.alert = alert;
+            objc_setAssociatedObject(alert, @selector(handleBackdropTap:), helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:helper action:@selector(handleBackdropTap:)];
+            [backdrop addGestureRecognizer:tap];
+        }
+    }];
 }
 
 #pragma mark - Native Operate Pill Injection ([ ♡ 赞 | 💬 评论 ] -> [ ♡ 赞 | 💬 评论 | ↪ 转发 ])
@@ -1443,7 +1666,7 @@ static void MFOnOperateBarForwardTap(UIButton *sender) {
               MFExtractDataItemFromObject(bar) ?:
               gMFCurrentDataItem;
     MFDismissOperateBar(bar);
-    MFOpenNativeComposeForDataItem(item);
+    MFShowForwardModeAlert(item);
 }
 
 static void MFInjectIntoOperatePillView(UIView *pillView, id _Nullable explicitDataItem) {
