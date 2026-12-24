@@ -577,86 +577,177 @@ static void MFPresentNativeCompose(UIViewController *composeVC) {
 
 #pragma mark - On-Demand Native WeChat Download (Only When User Taps Forward)
 
-static id _Nullable MFGetWCFacadeService(void) {
+static id _Nullable MFGetMMService(NSString *className) {
+    Class svcCls = NSClassFromString(className);
+    if (!svcCls) return nil;
     Class centerCls = NSClassFromString(@"MMServiceCenter");
-    Class facadeCls = NSClassFromString(@"WCFacade");
-    if (!centerCls || !facadeCls) return nil;
-    SEL defaultSel = NSSelectorFromString(@"defaultCenter");
-    if (![centerCls respondsToSelector:defaultSel]) return nil;
-    @try {
-        id center = ((id (*)(id, SEL))objc_msgSend)(centerCls, defaultSel);
-        SEL getSvcSel = NSSelectorFromString(@"getService:");
-        if (center && [center respondsToSelector:getSvcSel]) {
-            return ((id (*)(id, SEL, Class))objc_msgSend)(center, getSvcSel, facadeCls);
+    if (centerCls) {
+        SEL defaultSel = NSSelectorFromString(@"defaultCenter");
+        if ([centerCls respondsToSelector:defaultSel]) {
+            @try {
+                id center = ((id (*)(id, SEL))objc_msgSend)(centerCls, defaultSel);
+                SEL getSvcSel = NSSelectorFromString(@"getService:");
+                if (center && [center respondsToSelector:getSvcSel]) {
+                    id svc = ((id (*)(id, SEL, Class))objc_msgSend)(center, getSvcSel, svcCls);
+                    if (svc) return svc;
+                }
+            } @catch (__unused NSException *e) {}
         }
-    } @catch (__unused NSException *e) {}
+    }
+    Class ctxCls = NSClassFromString(@"MMContext");
+    if (ctxCls) {
+        SEL activeSel = NSSelectorFromString(@"activeUserContext");
+        if ([ctxCls respondsToSelector:activeSel]) {
+            @try {
+                id ctx = ((id (*)(id, SEL))objc_msgSend)(ctxCls, activeSel);
+                SEL getSvcSel = NSSelectorFromString(@"getService:");
+                if (ctx && [ctx respondsToSelector:getSvcSel]) {
+                    id svc = ((id (*)(id, SEL, Class))objc_msgSend)(ctx, getSvcSel, svcCls);
+                    if (svc) return svc;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return nil;
+}
+
+static id _Nullable MFGetWCFacadeService(void) {
+    return MFGetMMService(@"WCFacade");
+}
+
+static id _Nullable MFGetWCDownloadMgr(id _Nullable facade) {
+    id mgr = MFGetMMService(@"WCDownloadMgr");
+    if (mgr) return mgr;
+    if (facade) {
+        for (NSString *selName in @[@"downloadMgr", @"getDownloadMgr", @"m_downloadMgr"]) {
+            SEL sel = NSSelectorFromString(selName);
+            @try {
+                NSMethodSignature *sig = [facade methodSignatureForSelector:sel];
+                if (sig && sig.numberOfArguments == 2 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+                    id v = ((id (*)(id, SEL))objc_msgSend)(facade, sel);
+                    if (v) return v;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        Class cls = object_getClass(facade);
+        for (NSString *ivarName in @[@"m_downloadMgr", @"_m_downloadMgr", @"_downloadMgr", @"m_oDownloadMgr"]) {
+            Ivar iv = class_getInstanceVariable(cls, ivarName.UTF8String);
+            if (!iv) continue;
+            const char *enc = ivar_getTypeEncoding(iv);
+            if (enc && enc[0] == '@') {
+                @try {
+                    id v = object_getIvar(facade, iv);
+                    if (v) return v;
+                } @catch (__unused NSException *e) {}
+            }
+        }
+    }
     return nil;
 }
 
 static BOOL MFInvokeOneObjectArg(id target, NSString *selectorName, id arg) {
     if (!target || !arg || selectorName.length == 0) return NO;
     SEL sel = NSSelectorFromString(selectorName);
-    Class cls = object_getClass(target);
-    if (!MFIsConcreteInstanceMethod(cls, sel)) return NO;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m || method_getNumberOfArguments(m) != 3) return NO;
-    char *argType = method_copyArgumentType(m, 2);
-    BOOL ok = (argType && argType[0] == '@');
-    if (argType) free(argType);
-    if (!ok) return NO;
     @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3) return NO;
+        const char *argType = [sig getArgumentTypeAtIndex:2];
+        if (!argType || argType[0] != '@') return NO;
         ((void (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+        MFDiagnosticLog(@"Download invoked %@ on %@", selectorName, NSStringFromClass(object_getClass(target)));
         return YES;
     } @catch (__unused NSException *e) {
         return NO;
     }
 }
 
-static BOOL MFInvokeDownloadMediaWithType(id facade, id mediaItem, NSInteger downloadType) {
-    if (!facade || !mediaItem) return NO;
-    NSArray<NSString *> *sels = @[@"downloadMedia:downloadType:", @"forceDownloadMedia:downloadType:", @"beginDownloadMedia:downloadType:"];
+static BOOL MFInvokeDownloadMediaWithType(id target, id mediaItem, NSInteger downloadType) {
+    if (!target || !mediaItem) return NO;
+    NSArray<NSString *> *sels = @[
+        @"addDownloadTask:downloadType:",
+        @"pullDownloadMediaToFront:downloadType:",
+        @"forceDownloadMedia:downloadType:",
+        @"downloadMedia:downloadType:",
+        @"beginDownloadMedia:downloadType:",
+        @"forceDownloadImage:downloadType:",
+        @"downloadImage:downloadType:",
+        @"beginDownloadVideoWithMediaItem:downloadType:"
+    ];
     for (NSString *selName in sels) {
         SEL sel = NSSelectorFromString(selName);
-        Class cls = object_getClass(facade);
-        if (!MFIsConcreteInstanceMethod(cls, sel)) continue;
-        Method m = class_getInstanceMethod(cls, sel);
-        if (!m || method_getNumberOfArguments(m) != 4) continue;
-        char *a1 = method_copyArgumentType(m, 2);
-        char *a2 = method_copyArgumentType(m, 3);
-        BOOL ok = (a1 && a1[0] == '@' && a2 && (a2[0] == 'i' || a2[0] == 'I' || a2[0] == 'q' || a2[0] == 'Q' || a2[0] == 'l' || a2[0] == 'L'));
-        char t2 = a2 ? a2[0] : '\0';
-        if (a1) free(a1);
-        if (a2) free(a2);
-        if (!ok) continue;
         @try {
+            NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+            if (!sig || sig.numberOfArguments != 4) continue;
+            const char *a1 = [sig getArgumentTypeAtIndex:2];
+            const char *a2 = [sig getArgumentTypeAtIndex:3];
+            if (!a1 || a1[0] != '@' || !a2) continue;
+            char t2 = a2[0];
+            BOOL isIntLike = (t2 == 'i' || t2 == 'I' || t2 == 'q' || t2 == 'Q' || t2 == 'l' || t2 == 'L' || t2 == 's' || t2 == 'S' || t2 == 'c' || t2 == 'C' || t2 == 'B');
+            if (!isIntLike) continue;
             if (t2 == 'i' || t2 == 'I') {
-                ((void (*)(id, SEL, id, int))objc_msgSend)(facade, sel, mediaItem, (int)downloadType);
+                ((void (*)(id, SEL, id, int))objc_msgSend)(target, sel, mediaItem, (int)downloadType);
             } else {
-                ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(facade, sel, mediaItem, downloadType);
+                ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(target, sel, mediaItem, downloadType);
             }
+            MFDiagnosticLog(@"Download invoked %@ (type=%ld) on %@", selName, (long)downloadType, NSStringFromClass(object_getClass(target)));
             return YES;
         } @catch (__unused NSException *e) {}
     }
     return NO;
 }
 
-static void MFLogFacadeDownloadMethodsOnce(id facade) {
-    static BOOL logged = NO;
-    if (logged || !facade) return;
-    logged = YES;
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(object_getClass(facade), &count);
+static NSString *MFCollectDownloadSelectorsForClass(Class _Nullable cls) {
+    if (!cls) return @"(nil)";
     NSMutableArray<NSString *> *hits = [NSMutableArray array];
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = sel_getName(method_getName(methods[i]));
-        if (!name) continue;
-        if ((strstr(name, "Download") || strstr(name, "download")) && hits.count < 24) {
-            NSString *s = [NSString stringWithUTF8String:name];
-            if (s) [hits addObject:s];
+    Class cur = cls;
+    while (cur && cur != NSObject.class && hits.count < 24) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cur, &count);
+        for (unsigned int i = 0; i < count && hits.count < 24; i++) {
+            const char *name = sel_getName(method_getName(methods[i]));
+            if (!name) continue;
+            if (strstr(name, "Download") || strstr(name, "download")) {
+                NSString *s = [NSString stringWithUTF8String:name];
+                if (s && ![hits containsObject:s]) [hits addObject:s];
+            }
+        }
+        if (methods) free(methods);
+        cur = class_getSuperclass(cur);
+    }
+    return hits.count > 0 ? [hits componentsJoinedByString:@", "] : @"(none)";
+}
+
+static void MFLogDownloadDiscoveryOnce(id _Nullable facade, id _Nullable dlMgr, id _Nullable mediaItem) {
+    static BOOL logged = NO;
+    if (logged) return;
+    logged = YES;
+    MFDiagnosticLog(@"Download discovery: facadeCls=%@ dlMgrCls=%@ mediaCls=%@",
+                    facade ? NSStringFromClass(object_getClass(facade)) : @"nil",
+                    dlMgr ? NSStringFromClass(object_getClass(dlMgr)) : @"nil",
+                    mediaItem ? NSStringFromClass(object_getClass(mediaItem)) : @"nil");
+    MFDiagnosticLog(@"WCFacade class selectors: %@", MFCollectDownloadSelectorsForClass(NSClassFromString(@"WCFacade")));
+    MFDiagnosticLog(@"WCDownloadMgr class selectors: %@", MFCollectDownloadSelectorsForClass(NSClassFromString(@"WCDownloadMgr")));
+    if (mediaItem) {
+        MFDiagnosticLog(@"MediaItem class selectors: %@", MFCollectDownloadSelectorsForClass(object_getClass(mediaItem)));
+    }
+    int count = objc_getClassList(NULL, 0);
+    if (count > 0) {
+        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+        if (classes) {
+            objc_getClassList(classes, count);
+            NSMutableArray<NSString *> *wcDl = [NSMutableArray array];
+            for (int i = 0; i < count && wcDl.count < 16; i++) {
+                const char *cname = class_getName(classes[i]);
+                if (!cname) continue;
+                if (strstr(cname, "WC") == cname && strstr(cname, "Download") != NULL) {
+                    NSString *s = [NSString stringWithUTF8String:cname];
+                    if (s) [wcDl addObject:s];
+                }
+            }
+            free(classes);
+            MFDiagnosticLog(@"WC*Download* classes: %@", [wcDl componentsJoinedByString:@", "]);
         }
     }
-    if (methods) free(methods);
-    MFDiagnosticLog(@"WCFacade download selectors: %@", [hits componentsJoinedByString:@", "]);
 }
 
 static NSString * _Nullable MFResolveLiveLocalPath(MFMediaAsset *asset, BOOL isVideo) {
@@ -698,12 +789,13 @@ static UIImage * _Nullable MFGetCachedNativeImage(MFMediaAsset *asset) {
     id facade = MFGetWCFacadeService();
     if (facade) {
         SEL getImgSel = NSSelectorFromString(@"getImageFromMedia:");
-        if (MFIsConcreteInstanceMethod(object_getClass(facade), getImgSel)) {
-            @try {
+        @try {
+            NSMethodSignature *sig = [facade methodSignatureForSelector:getImgSel];
+            if (sig && sig.numberOfArguments == 3) {
                 id img = ((id (*)(id, SEL, id))objc_msgSend)(facade, getImgSel, raw);
                 if ([img isKindOfClass:UIImage.class]) return (UIImage *)img;
-            } @catch (__unused NSException *e) {}
-        }
+            }
+        } @catch (__unused NSException *e) {}
     }
     return nil;
 }
@@ -712,15 +804,38 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
     id raw = asset.rawItem;
     if (!raw) return NO;
     id facade = MFGetWCFacadeService();
+    id dlMgr = MFGetWCDownloadMgr(facade);
     __block BOOL triggered = NO;
     void (^work)(void) = ^{
-        if (facade) {
+        // 1. Try WCDownloadMgr first (primary Moments media downloader in WeChat 8.0.x)
+        if (dlMgr) {
             if (isVideo) {
-                for (NSString *sel in @[@"beginDownloadVideoWithMediaItem:", @"downloadVideo:", @"startDownloadVideo:", @"forceDownloadVideo:", @"downloadSight:"]) {
+                triggered = MFInvokeDownloadMediaWithType(dlMgr, raw, 4) ||
+                            MFInvokeDownloadMediaWithType(dlMgr, raw, 21);
+                if (!triggered) {
+                    for (NSString *sel in @[@"addDownloadTask:", @"startDownloadSight:", @"downloadSight:", @"beginDownloadVideoWithMediaItem:", @"startDownloadVideo:"]) {
+                        if (MFInvokeOneObjectArg(dlMgr, sel, raw)) { triggered = YES; break; }
+                    }
+                }
+            } else {
+                triggered = MFInvokeDownloadMediaWithType(dlMgr, raw, 1);
+                if (!triggered) {
+                    for (NSString *sel in @[@"forceDownloadImage:", @"downloadImage:", @"addDownloadTask:"]) {
+                        if (MFInvokeOneObjectArg(dlMgr, sel, raw)) { triggered = YES; break; }
+                    }
+                }
+            }
+        }
+
+        // 2. Try WCFacade (proxy-safe via methodSignatureForSelector:)
+        if (!triggered && facade) {
+            if (isVideo) {
+                for (NSString *sel in @[@"beginDownloadVideoWithMediaItem:", @"downloadVideo:", @"startDownloadVideo:", @"forceDownloadVideo:", @"downloadSight:", @"startDownloadSight:"]) {
                     if (MFInvokeOneObjectArg(facade, sel, raw)) { triggered = YES; break; }
                 }
                 if (!triggered) {
-                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 4) || MFInvokeDownloadMediaWithType(facade, raw, 21);
+                    triggered = MFInvokeDownloadMediaWithType(facade, raw, 4) ||
+                                MFInvokeDownloadMediaWithType(facade, raw, 21);
                 }
             } else {
                 for (NSString *sel in @[@"forceDownloadImage:", @"forceDownloadImageWithMediaItem:", @"downloadImage:", @"startDownloadImage:", @"downloadImageWithMediaItem:"]) {
@@ -730,21 +845,26 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
                     triggered = MFInvokeDownloadMediaWithType(facade, raw, 1);
                 }
             }
-            if (!triggered) {
-                MFLogFacadeDownloadMethodsOnce(facade);
-            }
         }
+
+        // 3. Try direct WCMediaItem download selectors
         if (!triggered) {
-            for (NSString *selName in (isVideo ? @[@"downloadSight", @"startDownload"] : @[@"startDownload"])) {
+            for (NSString *selName in (isVideo ? @[@"downloadSight", @"startDownload", @"forceDownload"] : @[@"startDownload", @"forceDownload"])) {
                 SEL sel = NSSelectorFromString(selName);
-                if (MFIsConcreteInstanceMethod(object_getClass(raw), sel)) {
-                    @try {
+                @try {
+                    NSMethodSignature *sig = [raw methodSignatureForSelector:sel];
+                    if (sig && sig.numberOfArguments == 2) {
                         ((void (*)(id, SEL))objc_msgSend)(raw, sel);
+                        MFDiagnosticLog(@"Download invoked %@ on %@", selName, NSStringFromClass(object_getClass(raw)));
                         triggered = YES;
                         break;
-                    } @catch (__unused NSException *e) {}
-                }
+                    }
+                } @catch (__unused NSException *e) {}
             }
+        }
+
+        if (!triggered) {
+            MFLogDownloadDiscoveryOnce(facade, dlMgr, raw);
         }
     };
     if (NSThread.isMainThread) {
@@ -752,7 +872,11 @@ static BOOL MFTriggerOnDemandNativeDownload(MFMediaAsset *asset, BOOL isVideo) {
     } else {
         dispatch_sync(dispatch_get_main_queue(), work);
     }
-    MFDiagnosticLog(@"On-demand native download triggered=%d isVideo=%d facade=%@", triggered ? 1 : 0, isVideo ? 1 : 0, facade ? @"YES" : @"NO");
+    MFDiagnosticLog(@"On-demand native download triggered=%d isVideo=%d facade=%@ dlMgr=%@",
+                    triggered ? 1 : 0,
+                    isVideo ? 1 : 0,
+                    facade ? @"YES" : @"NO",
+                    dlMgr ? @"YES" : @"NO");
     return triggered;
 }
 
