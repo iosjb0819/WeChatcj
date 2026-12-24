@@ -212,13 +212,190 @@ static void MFShowFloatingToast(NSString *message) {
     });
 }
 
-@interface MFAlertBackdropDismissHelper : NSObject
-@property (nonatomic, weak) UIAlertController *alert;
-@end
-@implementation MFAlertBackdropDismissHelper
-- (void)handleBackdropTap:(__unused UITapGestureRecognizer *)gr {
-    [self.alert dismissViewControllerAnimated:YES completion:nil];
+static UIVisualEffect *MFCreateNativeDialogGlassEffect(void) {
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        id effect = nil;
+        SEL styleSel = NSSelectorFromString(@"effectWithStyle:");
+        if ([glassClass respondsToSelector:styleSel]) {
+            NSMethodSignature *sig = [glassClass methodSignatureForSelector:styleSel];
+            if (sig && sig.numberOfArguments == 3 && sig.methodReturnType && sig.methodReturnType[0] == '@') {
+                @try {
+                    effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassClass, styleSel, 0);
+                } @catch (__unused NSException *e) { effect = nil; }
+            }
+        }
+        if (!effect) {
+            SEL plainSel = NSSelectorFromString(@"effect");
+            if ([glassClass respondsToSelector:plainSel]) {
+                @try {
+                    effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, plainSel);
+                } @catch (__unused NSException *e) { effect = nil; }
+            }
+        }
+        if (!effect) {
+            @try { effect = [[glassClass alloc] init]; } @catch (__unused NSException *e) { effect = nil; }
+        }
+        if ([effect isKindOfClass:UIVisualEffect.class]) {
+            return (UIVisualEffect *)effect;
+        }
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
 }
+
+@interface MFForwardModeOverlayView : UIView
+@property (nonatomic, strong) UIView *backdropView;
+@property (nonatomic, strong) UIView *cardShadowView;
+@property (nonatomic, copy) void (^onEdit)(void);
+@property (nonatomic, copy) void (^onPublish)(void);
+@property (nonatomic, assign) BOOL dismissed;
+@end
+
+@implementation MFForwardModeOverlayView
+
+- (instancetype)initWithFrame:(CGRect)frame onEdit:(void (^)(void))onEdit onPublish:(void (^)(void))onPublish {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _onEdit = [onEdit copy];
+    _onPublish = [onPublish copy];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    UIView *backdrop = [[UIView alloc] initWithFrame:self.bounds];
+    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    backdrop.alpha = 0.0;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBackdropTap)];
+    [backdrop addGestureRecognizer:tap];
+    [self addSubview:backdrop];
+    _backdropView = backdrop;
+
+    CGFloat cardW = MIN(frame.size.width - 56.0, 320.0);
+    CGFloat padX = 22.0;
+    CGFloat contentW = cardW - padX * 2.0;
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = @"转发朋友圈";
+    titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+    titleLabel.textColor = UIColor.labelColor;
+    titleLabel.textAlignment = NSTextAlignmentCenter;
+    titleLabel.numberOfLines = 1;
+    CGSize titleSz = [titleLabel sizeThatFits:CGSizeMake(contentW, CGFLOAT_MAX)];
+    CGFloat titleY = 24.0;
+    titleLabel.frame = CGRectMake(padX, titleY, contentW, ceil(titleSz.height));
+
+    UILabel *msgLabel = [[UILabel alloc] init];
+    msgLabel.text = @"可直接静默发表，或进入编辑页修改后再发";
+    msgLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+    msgLabel.textColor = UIColor.secondaryLabelColor;
+    msgLabel.textAlignment = NSTextAlignmentCenter;
+    msgLabel.numberOfLines = 0;
+    CGSize msgSz = [msgLabel sizeThatFits:CGSizeMake(contentW, CGFLOAT_MAX)];
+    CGFloat msgY = CGRectGetMaxY(titleLabel.frame) + 10.0;
+    msgLabel.frame = CGRectMake(padX, msgY, contentW, ceil(msgSz.height));
+
+    CGFloat btnY = CGRectGetMaxY(msgLabel.frame) + 24.0;
+    CGFloat btnH = 48.0;
+    CGFloat btnSide = 18.0;
+    CGFloat btnGap = 12.0;
+    CGFloat btnW = floor((cardW - btnSide * 2.0 - btnGap) * 0.5);
+    CGFloat cardH = btnY + btnH + 18.0;
+
+    UIView *shadowBox = [[UIView alloc] initWithFrame:CGRectMake(floor((frame.size.width - cardW) * 0.5),
+                                                                 floor((frame.size.height - cardH) * 0.5),
+                                                                 cardW,
+                                                                 cardH)];
+    shadowBox.backgroundColor = UIColor.clearColor;
+    shadowBox.layer.shadowColor = UIColor.blackColor.CGColor;
+    shadowBox.layer.shadowOpacity = 0.16;
+    shadowBox.layer.shadowRadius = 24.0;
+    shadowBox.layer.shadowOffset = CGSizeMake(0.0, 10.0);
+    shadowBox.alpha = 0.0;
+    shadowBox.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    [self addSubview:shadowBox];
+    _cardShadowView = shadowBox;
+
+    UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:MFCreateNativeDialogGlassEffect()];
+    glassView.frame = shadowBox.bounds;
+    glassView.layer.cornerRadius = 26.0;
+    glassView.layer.cornerCurve = kCACornerCurveContinuous;
+    glassView.clipsToBounds = YES;
+    [shadowBox addSubview:glassView];
+
+    UIView *tintOverlay = [[UIView alloc] initWithFrame:glassView.bounds];
+    tintOverlay.backgroundColor = [UIColor.systemBackgroundColor colorWithAlphaComponent:0.55];
+    tintOverlay.userInteractionEnabled = NO;
+    [glassView.contentView addSubview:tintOverlay];
+
+    [glassView.contentView addSubview:titleLabel];
+    [glassView.contentView addSubview:msgLabel];
+
+    UIButton *editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    editBtn.frame = CGRectMake(btnSide, btnY, btnW, btnH);
+    editBtn.backgroundColor = UIColor.secondarySystemFillColor;
+    editBtn.layer.cornerRadius = btnH * 0.5;
+    editBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    editBtn.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    [editBtn setTitle:@"编辑" forState:UIControlStateNormal];
+    [editBtn setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+    [editBtn addTarget:self action:@selector(handleEditTap) forControlEvents:UIControlEventTouchUpInside];
+    [glassView.contentView addSubview:editBtn];
+
+    UIButton *publishBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    publishBtn.frame = CGRectMake(btnSide + btnW + btnGap, btnY, btnW, btnH);
+    publishBtn.backgroundColor = [UIColor colorWithRed:7.0/255.0 green:193.0/255.0 blue:96.0/255.0 alpha:1.0];
+    publishBtn.layer.cornerRadius = btnH * 0.5;
+    publishBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    publishBtn.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    [publishBtn setTitle:@"发表" forState:UIControlStateNormal];
+    [publishBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [publishBtn addTarget:self action:@selector(handlePublishTap) forControlEvents:UIControlEventTouchUpInside];
+    [glassView.contentView addSubview:publishBtn];
+
+    return self;
+}
+
+- (void)presentAnimated {
+    [UIView animateWithDuration:0.28
+                          delay:0.0
+         usingSpringWithDamping:0.82
+          initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        self.backdropView.alpha = 1.0;
+        self.cardShadowView.alpha = 1.0;
+        self.cardShadowView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+- (void)dismissWithCompletion:(void (^ _Nullable)(void))completion {
+    if (self.dismissed) return;
+    self.dismissed = YES;
+    self.onEdit = nil;
+    self.onPublish = nil;
+    [UIView animateWithDuration:0.16 animations:^{
+        self.backdropView.alpha = 0.0;
+        self.cardShadowView.alpha = 0.0;
+        self.cardShadowView.transform = CGAffineTransformMakeScale(0.95, 0.95);
+    } completion:^(__unused BOOL finished) {
+        [self removeFromSuperview];
+        if (completion) completion();
+    }];
+}
+
+- (void)handleBackdropTap {
+    [self dismissWithCompletion:nil];
+}
+
+- (void)handleEditTap {
+    void (^cb)(void) = self.onEdit;
+    [self dismissWithCompletion:cb];
+}
+
+- (void)handlePublishTap {
+    void (^cb)(void) = self.onPublish;
+    [self dismissWithCompletion:cb];
+}
+
 @end
 
 NSString *MFCurrentHookStatusSummary(void) {
@@ -441,62 +618,36 @@ static UITextView * _Nullable MFFindInnerUITextView(id obj) {
     return nil;
 }
 
-static void MFLogComposePublishProbeOnce(UIViewController *vc) {
-    static BOOL logged = NO;
-    if (logged || !vc) return;
-    logged = YES;
+static void MFInvokeVoidNoArg(id target, NSString *selName) {
+    if (!target || selName.length == 0) return;
+    SEL sel = NSSelectorFromString(selName);
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2) return;
+        ((void (*)(id, SEL))objc_msgSend)(target, sel);
+    } @catch (__unused NSException *e) {}
+}
 
-    NSMutableArray<NSString *> *sels = [NSMutableArray array];
-    Class cur = vc.class;
-    while (cur && cur != UIViewController.class && sels.count < 40) {
-        unsigned int count = 0;
-        Method *methods = class_copyMethodList(cur, &count);
-        for (unsigned int i = 0; i < count && sels.count < 40; i++) {
-            const char *name = sel_getName(method_getName(methods[i]));
-            if (!name) continue;
-            if (strstr(name, "Done") || strstr(name, "Send") || strstr(name, "Post") ||
-                strstr(name, "Commit") || strstr(name, "Publish") || strstr(name, "Finish") ||
-                strstr(name, "Right") || strstr(name, "TextViewDidChange") || strstr(name, "textViewDidChange") ||
-                strstr(name, "Height") || strstr(name, "Layout")) {
-                NSString *s = [NSString stringWithFormat:@"%s(%u)", name, method_getNumberOfArguments(methods[i])];
-                if (![sels containsObject:s]) [sels addObject:s];
-            }
+static BOOL MFInvokeGrowTextViewHeightChanged(id target, id tv, CGFloat height) {
+    if (!target || !tv) return NO;
+    SEL sel = NSSelectorFromString(@"MMGrowTextViewHeightDidChanged:");
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 3) return NO;
+        const char *argType = [sig getArgumentTypeAtIndex:2];
+        if (!argType) return NO;
+        if (argType[0] == '@') {
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel, tv);
+            return YES;
+        } else if (argType[0] == 'd') {
+            ((void (*)(id, SEL, double))objc_msgSend)(target, sel, (double)height);
+            return YES;
+        } else if (argType[0] == 'f') {
+            ((void (*)(id, SEL, float))objc_msgSend)(target, sel, (float)height);
+            return YES;
         }
-        if (methods) free(methods);
-        cur = class_getSuperclass(cur);
-    }
-    MFDiagnosticLog(@"ComposeProbe cls=%@ sels=[%@]", NSStringFromClass(vc.class), [sels componentsJoinedByString:@", "]);
-
-    __weak UIViewController *weakVC = vc;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIViewController *strongVC = weakVC;
-        if (!strongVC) return;
-        UIBarButtonItem *rItem = strongVC.navigationItem.rightBarButtonItem;
-        NSString *rTitle = rItem.title ?: @"nil";
-        NSString *rTarget = rItem.target ? NSStringFromClass(object_getClass(rItem.target)) : @"nil";
-        NSString *rAction = rItem.action ? NSStringFromSelector(rItem.action) : @"nil";
-        NSMutableArray<NSString *> *btnInfo = [NSMutableArray array];
-        UIView *cv = rItem.customView;
-        if (cv) {
-            NSMutableArray<UIButton *> *btns = [NSMutableArray array];
-            if ([cv isKindOfClass:UIButton.class]) [btns addObject:(UIButton *)cv];
-            for (UIView *sub in cv.subviews) {
-                if ([sub isKindOfClass:UIButton.class]) [btns addObject:(UIButton *)sub];
-            }
-            for (UIButton *b in btns) {
-                for (id t in b.allTargets) {
-                    NSArray<NSString *> *acts = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
-                    [btnInfo addObject:[NSString stringWithFormat:@"btn(%@)->%@:%@",
-                                        b.currentTitle ?: @"",
-                                        NSStringFromClass(object_getClass(t)),
-                                        [acts componentsJoinedByString:@"/"]]];
-                }
-            }
-        }
-        MFDiagnosticLog(@"ComposeProbe rightBar: count=%lu title=%@ target=%@ action=%@ custom=[%@]",
-                        (unsigned long)strongVC.navigationItem.rightBarButtonItems.count,
-                        rTitle, rTarget, rAction, [btnInfo componentsJoinedByString:@", "]);
-    });
+    } @catch (__unused NSException *e) {}
+    return NO;
 }
 
 static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption) {
@@ -507,7 +658,7 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
     MFSafeSetValue(vc, @"setForwardText:", caption);
 
     __weak UIViewController *weakVC = vc;
-    void (^applyAndRelayout)(BOOL) = ^(BOOL forceRelayout) {
+    void (^applyAndRelayout)(BOOL) = ^(BOOL finalPass) {
         UIViewController *strongVC = weakVC;
         if (!strongVC) return;
         if (!strongVC.isViewLoaded) {
@@ -550,10 +701,17 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
             }
         }
 
-        if (changed || forceRelayout) {
+        if (changed || finalPass) {
+            CGFloat fitH = 0.0;
+            CGFloat targetH = 0.0;
             if (innerTV) {
+                if (tv != innerTV && [tv respondsToSelector:@selector(textViewDidChange:)]) {
+                    @try {
+                        ((void (*)(id, SEL, id))objc_msgSend)(tv, @selector(textViewDidChange:), innerTV);
+                    } @catch (__unused NSException *e) {}
+                }
                 id<UITextViewDelegate> del = innerTV.delegate;
-                if (del && [del respondsToSelector:@selector(textViewDidChange:)]) {
+                if (del && del != tv && [del respondsToSelector:@selector(textViewDidChange:)]) {
                     @try { [del textViewDidChange:innerTV]; } @catch (__unused NSException *e) {}
                 }
                 [[NSNotificationCenter defaultCenter] postNotificationName:UITextViewTextDidChangeNotification object:innerTV];
@@ -562,6 +720,31 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
                         ((void (*)(id, SEL, id))objc_msgSend)(strongVC, @selector(textViewDidChange:), innerTV);
                     } @catch (__unused NSException *e) {}
                 }
+
+                CGFloat fitW = innerTV.bounds.size.width;
+                if (fitW < 80.0 && [tv isKindOfClass:UIView.class]) {
+                    fitW = ((UIView *)tv).bounds.size.width;
+                }
+                if (fitW < 80.0) {
+                    fitW = strongVC.view.bounds.size.width - 40.0;
+                }
+                if (fitW > 80.0) {
+                    CGSize fitSize = [innerTV sizeThatFits:CGSizeMake(fitW, CGFLOAT_MAX)];
+                    fitH = ceil(fitSize.height);
+                    CGFloat curH = [tv isKindOfClass:UIView.class] ? ((UIView *)tv).frame.size.height : innerTV.frame.size.height;
+                    targetH = MIN(260.0, MAX(curH, fitH + 18.0));
+                    if ([tv isKindOfClass:UIView.class] && targetH > ((UIView *)tv).frame.size.height + 1.0) {
+                        UIView *tvView = (UIView *)tv;
+                        CGRect tf = tvView.frame;
+                        tf.size.height = targetH;
+                        tvView.frame = tf;
+                    }
+                    if (targetH > innerTV.frame.size.height + 1.0) {
+                        CGRect itf = innerTV.frame;
+                        itf.size.height = targetH;
+                        innerTV.frame = itf;
+                    }
+                }
                 [innerTV setNeedsLayout];
                 [innerTV layoutIfNeeded];
             }
@@ -569,13 +752,15 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
                 [(UIView *)tv setNeedsLayout];
                 [(UIView *)tv layoutIfNeeded];
             }
+            BOOL heightCb = MFInvokeGrowTextViewHeightChanged(strongVC, tv, targetH > 0 ? targetH : fitH);
+            MFInvokeVoidNoArg(strongVC, @"layoutCommitContentContainer");
+            MFInvokeVoidNoArg(strongVC, @"layoutCommitInputViewsForDismissedState");
+            MFInvokeVoidNoArg(strongVC, @"onDragableSelectorViewHeightChanged");
             [strongVC.view setNeedsLayout];
             [strongVC.view layoutIfNeeded];
-            if (forceRelayout) {
-                MFDiagnosticLog(@"Prefill relayout done: tvCls=%@ innerTV=%@ del=%@",
-                                NSStringFromClass(object_getClass(tv)),
-                                innerTV ? NSStringFromClass(innerTV.class) : @"nil",
-                                innerTV.delegate ? NSStringFromClass(object_getClass(innerTV.delegate)) : @"nil");
+            if (finalPass) {
+                CGFloat tvH = [tv isKindOfClass:UIView.class] ? ((UIView *)tv).frame.size.height : 0.0;
+                MFDiagnosticLog(@"Prefill relayout done: tvH=%.0f fitH=%.0f heightCb=%d", tvH, fitH, heightCb ? 1 : 0);
             }
         }
     };
@@ -583,7 +768,10 @@ static void MFPrefillCaptionOnComposeVC(UIViewController *vc, NSString *caption)
     dispatch_async(dispatch_get_main_queue(), ^{
         applyAndRelayout(NO);
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        applyAndRelayout(NO);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         applyAndRelayout(YES);
     });
 }
@@ -698,7 +886,6 @@ static UIViewController *MFCreateNativeCommitVC(MFForwardPayload *payload,
     MFDiagnosticLog(@"Created compose VC: %@ (delegate=%@)",
                     NSStringFromClass(vc.class),
                     timelineVC ? NSStringFromClass(timelineVC.class) : @"nil");
-    MFLogComposePublishProbeOnce(vc);
 
     if (payload.caption.length > 0) {
         MFPrefillCaptionOnComposeVC(vc, payload.caption);
@@ -1557,43 +1744,20 @@ BOOL MFOpenNativeComposeForDataItem(id _Nullable dataItem) {
 static void MFShowForwardModeAlert(id _Nullable dataItem) {
     if (!MFIsForwardEnabled() || gMFPresentingCompose) return;
     id target = dataItem ?: gMFCurrentDataItem;
-    UIViewController *presenter = gMFCurrentMomentsVC;
-    if (!presenter || !presenter.view.window || presenter.presentedViewController) {
-        presenter = MFTopViewController(nil);
-    }
-    if (!presenter) {
+    UIWindow *win = MFKeyWindow();
+    if (!win) {
         MFStartForwardFlowForDataItem(target, NO);
         return;
     }
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"转发朋友圈"
-                                                                   message:@"可直接静默发表，或进入编辑页修改"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    UIAlertAction *editAction = [UIAlertAction actionWithTitle:@"编辑"
-                                                         style:UIAlertActionStyleDefault
-                                                       handler:^(__unused UIAlertAction *action) {
+    MFForwardModeOverlayView *overlay = [[MFForwardModeOverlayView alloc] initWithFrame:win.bounds
+                                                                                 onEdit:^{
         MFStartForwardFlowForDataItem(target, NO);
-    }];
-    UIAlertAction *publishAction = [UIAlertAction actionWithTitle:@"发表"
-                                                            style:UIAlertActionStyleDefault
-                                                          handler:^(__unused UIAlertAction *action) {
+    }
+                                                                              onPublish:^{
         MFStartForwardFlowForDataItem(target, YES);
     }];
-    [alert addAction:editAction];
-    [alert addAction:publishAction];
-    alert.preferredAction = publishAction;
-
-    [presenter presentViewController:alert animated:YES completion:^{
-        UIView *backdrop = alert.view.superview.subviews.firstObject;
-        if (backdrop) {
-            backdrop.userInteractionEnabled = YES;
-            MFAlertBackdropDismissHelper *helper = [[MFAlertBackdropDismissHelper alloc] init];
-            helper.alert = alert;
-            objc_setAssociatedObject(alert, @selector(handleBackdropTap:), helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:helper action:@selector(handleBackdropTap:)];
-            [backdrop addGestureRecognizer:tap];
-        }
-    }];
+    [win addSubview:overlay];
+    [overlay presentAnimated];
 }
 
 #pragma mark - Native Operate Pill Injection ([ ♡ 赞 | 💬 评论 ] -> [ ♡ 赞 | 💬 评论 | ↪ 转发 ])
